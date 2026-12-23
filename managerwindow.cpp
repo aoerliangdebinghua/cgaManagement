@@ -115,7 +115,12 @@ ManagerWindow::ManagerWindow(QWidget *parent)
     m_fastTimer.start();
     m_slowTimer.start();
 
-    QTimer::singleShot(400, this, [this]() { m_hub->fullScan(); });
+    if (!m_savedPorts.isEmpty())
+    {
+        const QList<int> known = m_savedPorts;
+        QTimer::singleShot(120, this, [this, known]() { m_hub->refreshPorts(known); });
+    }
+    QTimer::singleShot(1500, this, [this]() { m_hub->fullScan(); });
 
     logMsg(QStringLiteral("管理器已启动。若列表空白，点「全量扫描」，并确认各 CGA 已运行。"));
 }
@@ -217,6 +222,9 @@ void ManagerWindow::buildTopBar(QVBoxLayout *root)
         "刷新界面里已发现实例的间隔（只对已知端口读状态，不重新扫端口）。\n"
         "0.2~0.5 秒接近实时；实例多（20 个以上）或机器慢时用 1~2 秒更稳。"));
 
+    QPushButton *diagBtn = new QPushButton(QStringLiteral("自检端口…"), bar);
+    diagBtn->setToolTip(QStringLiteral("输入一个端口，检查 TCP 能不能连、HTTP 返回什么，用来定位「读不出数据」"));
+
     QPushButton *dirBtn = new QPushButton(QStringLiteral("脚本目录…"), bar);
 
     m_status = new QLabel(QStringLiteral("就绪"), bar);
@@ -226,6 +234,7 @@ void ManagerWindow::buildTopBar(QVBoxLayout *root)
     h->addWidget(reloadBtn);
     h->addWidget(m_autoRefresh);
     h->addWidget(m_intervalSel);
+    h->addWidget(diagBtn);
     h->addWidget(dirBtn);
     h->addStretch(1);
     h->addWidget(m_status);
@@ -249,6 +258,14 @@ void ManagerWindow::buildTopBar(QVBoxLayout *root)
         const int ms = m_intervalSel->currentData().toInt();
         m_fastTimer.setInterval(ms > 0 ? ms : 1000);
         saveState();
+    });
+    connect(diagBtn, &QPushButton::clicked, this, [this]() {
+        bool ok = false;
+        const int port = QInputDialog::getInt(this, QStringLiteral("自检端口"),
+                                              QStringLiteral("CGA 的 GUI 端口（14396~15395）："),
+                                              14396, 1024, 65535, 1, &ok);
+        if (ok)
+            m_hub->diagnose(port);
     });
     connect(dirBtn, &QPushButton::clicked, this, [this]() {
         const QString d = QFileDialog::getExistingDirectory(
@@ -1962,6 +1979,14 @@ void ManagerWindow::saveState()
     root.insert(QStringLiteral("qopts"), qo);
 
     root.insert(QStringLiteral("scriptRoot"), m_scriptRoot);
+    QJsonArray ports;
+    {
+        const QList<int> ks = m_hub->instances().keys();
+        for (int i = 0; i < ks.size(); ++i)
+            ports.append(ks.at(i));
+    }
+    root.insert(QStringLiteral("ports"), ports);
+
     root.insert(QStringLiteral("refreshMs"),
                 m_intervalSel ? m_intervalSel->currentData().toInt() : 1000);
 
@@ -2031,6 +2056,13 @@ void ManagerWindow::loadState()
     const QStringList ckeys = co.keys();
     for (int i = 0; i < ckeys.size(); ++i)
         m_collapsed.insert(ckeys.at(i), co.value(ckeys.at(i)).toBool(false));
+
+    m_savedPorts.clear();
+    {
+        const QJsonArray arr = root.value(QStringLiteral("ports")).toArray();
+        for (int i = 0; i < arr.size(); ++i)
+            m_savedPorts.append(arr.at(i).toInt());
+    }
 
     if (m_intervalSel)
     {

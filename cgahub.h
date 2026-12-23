@@ -28,6 +28,8 @@ public:
 
     void fullScan();        // 扫 14396 ~ 15395
     void refreshKnown();    // 只刷已知端口
+    void refreshPorts(const QList<int> &ports);   // 直接读指定端口（启动时先用上次的端口）
+    void diagnose(int port);                      // 自检：TCP 能否连 + HTTP 返回码和内容
 
     // action: load / start / stop / restart
     void enqueueActions(const QVector<int> &ports, const QString &action, const QJsonObject &payload);
@@ -59,9 +61,7 @@ private:
     QNetworkReply *startPost(int port, const QString &path, const QString &kind,
                              const QJsonObject &body);
     void probe(int port, bool fallback);
-    void nextTcpProbe();       // 全量扫描第一阶段：只用 QTcpSocket 探端口，不开 HTTP 线程
-    void startHttpStage();
-    void noteFail(int port);   // 读失败：标记离线，连续多次才移除     // 第二阶段：只对已开的端口发 HTTP
+    void noteFail(int port);   // 读失败：标记离线，连续多次才移除
     void onReadyRead();
     void finishOne();
 
@@ -71,11 +71,7 @@ private:
     QHash<QNetworkReply *, QByteArray> m_buf;   // 边收边攒，超时/被中断也能拿到已到字节
 
     QQueue<int> m_scanPorts;
-    QList<int> m_openPorts;    // TCP 阶段探到有服务在听的端口
-    int m_sockPending = 0;     // 在连的 socket 数
-    int m_tcpTotal = 0;        // 本轮要探的端口总数（进度日志用）
-    int m_tcpDone = 0;
-    bool m_inTcp = false;      // 正在 TCP 阶段
+    int m_scanGen = 0;         // 扫描轮次号，防止上一轮的兜底定时器误触发
     bool m_logScanEnd = false; // 只有全量扫描结束才打「扫描完成」，日常刷新不打（避免刷屏）
     int m_scanActive = 0;
     int m_pending = 0;

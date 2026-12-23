@@ -12,7 +12,7 @@
 static const int kPortMin = 14396;
 static const int kPortMax = 15395;
 static const int kParallel = 32;
-static const int kSockParallel = 96;
+static const int kSockParallel = 48;
 
 CgaHub::CgaHub(QObject *parent)
     : QObject(parent)
@@ -54,7 +54,14 @@ QNetworkReply *CgaHub::startGet(int port, const QString &path, const QString &ki
     tm->setSingleShot(true);
     connect(tm, &QTimer::timeout, reply, &QNetworkReply::abort);
     // CGA 的 GetStatus 要读游戏内存，多开或机器卡时 2 秒不够，会被当成「读不到」
-    tm->start(kind == QStringLiteral("proc") ? 2500 : 5000);
+    // 日常刷新给足 5 秒（真 CGA 读内存慢）；全量扫描里的「找端口」只等 2 秒，
+    // 免得一堆不回包的端口把扫描拖到几十秒
+    int ms = 5000;
+    if (kind == QStringLiteral("proc"))
+        ms = 2500;
+    else if (kind == QStringLiteral("scan"))
+        ms = 2000;
+    tm->start(ms);
     return reply;
 }
 
@@ -92,107 +99,52 @@ void CgaHub::probe(int port, bool fallback)
 
 void CgaHub::fullScan()
 {
-    if (m_inTcp || !m_scanPorts.isEmpty() || m_pending > 0 || m_sockPending > 0)
+    // 注意：这里只发 HTTP，不再先做 TCP 探活。
+    // 探活虽然快，但在 Windows 上遇到丢包的端口时会出现「连不上也不报错」，
+    // 计数减不回去，整轮扫描就永远结束不了（日志只显示「开始全量扫描」）。
+    if (!m_scanPorts.isEmpty() || m_pending > 0)
         return;
 
     m_scanPorts.clear();
     for (int p = kPortMin; p <= kPortMax; ++p)
     {
-        // 已经认识的端口交给日常刷新，全量扫描只找「还没发现」的，
-        // 免得每 60 秒拿一次 TCP 去连接正在跑的 CGA
+        // 已经认识的端口交给日常刷新，全量扫描只找「还没发现」的
         if (!m_inst.contains(p))
             m_scanPorts.enqueue(p);
     }
 
-    m_openPorts.clear();
     m_emitted = false;
     m_logScanEnd = true;
-    m_inTcp = true;
-    m_tcpTotal = m_scanPorts.size();
-    m_tcpDone = 0;
-    emit logLine(QStringLiteral("开始全量扫描 %1 ~ %2（跳过已知 %3 个，先探端口，再读状态）")
-                     .arg(kPortMin).arg(kPortMax).arg(m_inst.size()));
-    nextTcpProbe();
-}
+    const int total = m_scanPorts.size();
 
-// 第一阶段：QTcpSocket 只连不发数据，连上就记下端口并立刻断开。
-// 这样 1000 个端口不会各自起一条 HTTP 线程，扫描时间从几十秒降到一两秒。
-void CgaHub::nextTcpProbe()
-{
-    while (!m_scanPorts.isEmpty() && m_sockPending < kSockParallel)
-    {
-        const int port = m_scanPorts.dequeue();
-        ++m_sockPending;
-        ++m_tcpDone;
+    emit logLine(QStringLiteral("开始全量扫描 %1 ~ %2（跳过已知 %3 个，待探 %4 个）")
+                     .arg(kPortMin).arg(kPortMax).arg(m_inst.size()).arg(total));
 
-        QTcpSocket *s = new QTcpSocket(this);
-        s->setProperty("port", port);
-        s->setProperty("done", false);
-
-        connect(s, &QTcpSocket::connected, this, [this, s]() {
-            if (!s->property("done").toBool())
-            {
-                s->setProperty("done", true);
-                m_openPorts.append(s->property("port").toInt());
-                s->disconnectFromHost();   // 优雅断开，不发 RST
-                s->deleteLater();
-                --m_sockPending;
-                nextTcpProbe();
-            }
-        });
-        connect(s, &QTcpSocket::errorOccurred, this, [this, s](QAbstractSocket::SocketError) {
-            if (!s->property("done").toBool())
-            {
-                s->setProperty("done", true);
-                s->deleteLater();
-                --m_sockPending;
-                nextTcpProbe();
-            }
-        });
-
-        // 400ms 连不上就当没开（本机端口，正常要么立刻连上要么立刻被拒）
-        QTimer::singleShot(600, s, [s]() {
-            if (!s->property("done").toBool() && s->state() != QAbstractSocket::ConnectedState)
-                s->abort();
-        });
-
-        s->connectToHost(QStringLiteral("127.0.0.1"), static_cast<quint16>(port));
-    }
-
-    if (!m_scanPorts.isEmpty() || m_sockPending > 0)
-    {
-        if (m_tcpDone > 0 && m_tcpDone % 250 == 0 && m_tcpDone < m_tcpTotal)
-            emit logLine(QStringLiteral("已探端口 %1 / %2，发现 %3 个在听")
-                             .arg(m_tcpDone).arg(m_tcpTotal).arg(m_openPorts.size()));
-        return;
-    }
-
-    startHttpStage();
-}
-
-// 第二阶段：只对第一阶段连上的端口读状态
-void CgaHub::startHttpStage()
-{
-    m_inTcp = false;
-    m_tcpDone = 0;
-
-    if (m_openPorts.isEmpty())
+    if (total == 0)
     {
         m_emitted = true;
         emit listChanged();
-        emit logLine(QStringLiteral("扫描完成：0 个实例（%1 个端口都没有服务在听）").arg(m_tcpTotal));
+        emit logLine(QStringLiteral("扫描完成：%1 个实例（没有新端口要探）").arg(m_inst.size()));
+        m_logScanEnd = false;
         return;
     }
 
-    emit logLine(QStringLiteral("端口探测完成：%1 个在听，开始读状态").arg(m_openPorts.size()));
+    // 兜底：40 秒还没扫完就强制收尾，界面先出结果，绝不卡死在「正在扫描」
+    const int gen = ++m_scanGen;
+    QTimer::singleShot(40000, this, [this, gen]() {
+        if (gen != m_scanGen)
+            return;
+        if (m_scanPorts.isEmpty() && m_pending == 0)
+            return;
+        emit logLine(QStringLiteral("扫描超过 40 秒，先收尾（有端口不回包，剩下的下一轮再说）"));
+        m_scanPorts.clear();
+        m_pending = 0;
+        m_emitted = true;
+        m_logScanEnd = false;
+        emit listChanged();
+    });
 
-    for (int i = 0; i < m_openPorts.size(); ++i)
-    {
-        ++m_pending;
-        m_emitted = false;
-        probe(m_openPorts.at(i), false);
-    }
-    m_openPorts.clear();
+    pumpScan();
 }
 
 void CgaHub::refreshKnown()
@@ -209,17 +161,22 @@ void CgaHub::refreshKnown()
 
     m_emitted = false;
     m_logScanEnd = false;   // 日常刷新：只更新界面，不写「扫描完成」
+    ++m_scanGen;            // 让上一轮的全量扫描兜底定时器失效
     pumpScan();
 }
 
 void CgaHub::pumpScan()
 {
-    while (!m_scanPorts.isEmpty() && m_pending < kParallel)
+    // 全量扫描时多开一路（64）以缩短最坏耗时；日常刷新用 32 更温和
+    const int par = m_logScanEnd ? 64 : kParallel;
+    while (!m_scanPorts.isEmpty() && m_pending < par)
     {
         const int port = m_scanPorts.dequeue();
         ++m_pending;
         m_emitted = false;
-        probe(port, false);
+        // 全量扫描用 scan（2 秒超时），日常刷新用 status（5 秒）
+        startGet(port, QStringLiteral("/cga/GetStatus"),
+                 m_logScanEnd ? QStringLiteral("scan") : QStringLiteral("status"));
     }
 }
 
@@ -345,11 +302,16 @@ void CgaHub::onReplyFinished(QNetworkReply *reply)
         return;
     }
 
-    const int n = m_failCount.value(port) + 1;
-    if (n == 1 || n == 4 || n == 8)
-        emit logLine(QStringLiteral("%1 读不到状态（第 %2 次）：%3")
-                         .arg(port).arg(n).arg(reply->errorString()));
-    noteFail(port);
+    // 只有「本来认识的实例」突然读不到才值得记一笔；
+    // 空端口不记日志、也不计数，否则一次全量扫描能刷上千行
+    if (m_inst.contains(port))
+    {
+        const int n = m_failCount.value(port) + 1;
+        if (n == 1 || n == 4 || n == 8)
+            emit logLine(QStringLiteral("%1 读不到状态（第 %2 次）：%3")
+                             .arg(port).arg(n).arg(reply->errorString()));
+        noteFail(port);
+    }
     finishOne();
 }
 
@@ -373,6 +335,62 @@ void CgaHub::noteFail(int port)
         m_inst.remove(port);
         m_failCount.remove(port);
     }
+}
+
+// 直接对指定端口读状态：不探端口，启动时先用上次记住的端口把界面填上
+void CgaHub::refreshPorts(const QList<int> &ports)
+{
+    if (ports.isEmpty())
+        return;
+    if (!m_scanPorts.isEmpty() || m_pending > 0)
+        return;
+
+    m_emitted = false;
+    ++m_scanGen;
+    for (int i = 0; i < ports.size(); ++i)
+    {
+        ++m_pending;
+        probe(ports.at(i), false);
+    }
+    emit logLine(QStringLiteral("先读上次记住的 %1 个端口").arg(ports.size()));
+}
+
+// 自检一个端口：TCP 通不通、HTTP 回什么
+void CgaHub::diagnose(int port)
+{
+    emit logLine(QStringLiteral("=== 自检 %1 ===").arg(port));
+
+    QTcpSocket *s = new QTcpSocket(this);
+    connect(s, &QTcpSocket::connected, this, [this, port, s]() {
+        emit logLine(QStringLiteral("自检 %1：TCP 连得上（服务在听）").arg(port));
+        s->disconnectFromHost();
+        s->deleteLater();
+    });
+    connect(s, &QTcpSocket::errorOccurred, this, [this, port, s](QAbstractSocket::SocketError) {
+        emit logLine(QStringLiteral("自检 %1：TCP 连不上 —— %2").arg(port).arg(s->errorString()));
+        s->deleteLater();
+    });
+    s->connectToHost(QStringLiteral("127.0.0.1"), static_cast<quint16>(port));
+
+    QUrl url(QStringLiteral("http://127.0.0.1:%1/cga/GetStatus").arg(port));
+    QNetworkRequest req(url);
+    req.setRawHeader("Connection", "close");
+    QNetworkReply *r = m_nam.get(req);
+    QTimer *tm = new QTimer(r);
+    tm->setSingleShot(true);
+    connect(tm, &QTimer::timeout, r, &QNetworkReply::abort);
+    tm->start(6000);
+    connect(r, &QNetworkReply::finished, this, [this, port, r]() {
+        const QByteArray b = r->readAll();
+        const int code = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        emit logLine(QStringLiteral("自检 %1：HTTP %2，%3 字节，错误：%4")
+                         .arg(port).arg(code).arg(b.size())
+                         .arg(r->error() == QNetworkReply::NoError
+                                  ? QStringLiteral("无") : r->errorString()));
+        emit logLine(QStringLiteral("自检 %1：返回内容 %2")
+                         .arg(port).arg(QString::fromUtf8(b.left(200))));
+        r->deleteLater();
+    });
 }
 
 void CgaHub::enqueueActions(const QVector<int> &ports, const QString &action,

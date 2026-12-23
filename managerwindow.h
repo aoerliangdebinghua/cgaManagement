@@ -133,6 +133,7 @@ private:
     QLabel *m_status = 0;
     QCheckBox *m_autoRefresh = 0;
     QComboBox *m_intervalSel = 0;   // 自动刷新间隔（毫秒）
+    QList<int> m_savedPorts;        // 上次见过的端口，启动时先读它们，不等扫描
     QTimer m_fastTimer;
     QTimer m_slowTimer;
 
