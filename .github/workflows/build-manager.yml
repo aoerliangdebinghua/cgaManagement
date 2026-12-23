@@ -13,7 +13,9 @@ permissions:
 
 jobs:
   build-win32:
-    runs-on: windows-latest
+    # 钉住 windows-2022：windows-latest 现在已是 VS 2026 / MSVC 14.5x，
+    # 那套 STL 删掉了 stdext::checked_array_iterator，Qt 5.15.2 会直接编不过
+    runs-on: windows-2022
 
     steps:
       - name: 取出源码
@@ -40,6 +42,20 @@ jobs:
             aqt install-qt windows desktop 5.15.2 win32_msvc2019 -O C:\Qt --base https://mirrors.ustc.edu.cn/qtproject
           )
           echo C:\Qt\5.15.2\msvc2019\bin>>%GITHUB_PATH%
+
+      - name: 修补 Qt 5.15.2 头（新版 MSVC 删了 stdext::checked_array_iterator）
+        shell: pwsh
+        run: |
+          $f = 'C:\Qt\5.15.2\msvc2019\include\QtCore\qcompilerdetection.h'
+          $s = Get-Content $f -Raw
+          if ($s -match 'stdext::make_checked_array_iterator') {
+            $s = $s -replace 'stdext::make_checked_array_iterator\(x, size_t\(N\)\)', '(x)'
+            $s = $s -replace 'stdext::make_unchecked_array_iterator\(x\)', '(x)'
+            [IO.File]::WriteAllText($f, $s, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host '已把 QT_MAKE_CHECKED_ARRAY_ITERATOR 退化成 (x)'
+          } else {
+            Write-Host '不需要修补：这套 Qt 头里已经不含 stdext 调用'
+          }
 
       - name: 校验工具链
         shell: cmd
@@ -102,3 +118,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/CGAMultiManager-win32.zip
+#（注：内容由AI生成）
