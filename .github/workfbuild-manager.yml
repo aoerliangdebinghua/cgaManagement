@@ -1,0 +1,104 @@
+name: build-manager
+
+# 独立仓库：推代码或手动点都会出包
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+  release:
+    types: [ created ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-win32:
+    runs-on: windows-latest
+
+    steps:
+      - name: 取出源码
+        uses: actions/checkout@v4
+
+      - name: 启用 MSVC x86 环境
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: 准备 Python（aqtinstall 用）
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装 Qt 5.15.2 x86
+        shell: cmd
+        run: |
+          python -m pip install --upgrade pip
+          pip install "aqtinstall==3.1.9"
+          aqt install-qt windows desktop 5.15.2 win32_msvc2019 -O C:\Qt --base https://download.qt.io
+          if errorlevel 1 (
+            echo [warn] 主站失败，改用中科大镜像
+            aqt install-qt windows desktop 5.15.2 win32_msvc2019 -O C:\Qt --base https://mirrors.ustc.edu.cn/qtproject
+          )
+          echo C:\Qt\5.15.2\msvc2019\bin>>%GITHUB_PATH%
+
+      - name: 校验工具链
+        shell: cmd
+        run: |
+          qmake -v
+          nmake /?
+
+      - name: 编译
+        shell: cmd
+        run: |
+          qmake CGAMultiManager.pro -spec win32-msvc "CONFIG+=release"
+          if errorlevel 1 exit /b 1
+          nmake
+          if errorlevel 1 exit /b 1
+
+      - name: 收集 Qt 运行库并打包
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $exe = Get-ChildItem -Path . -Recurse -Include CGAMultiManager.exe -File |
+                 Where-Object { $_.FullName -notmatch '\\dist\\' -and $_.FullName -notmatch '\\.git\\' } |
+                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $exe) { throw '没找到 CGAMultiManager.exe，编译没成功' }
+          Write-Host "exe: $($exe.FullName)"
+
+          $out = Join-Path $PWD 'dist\CGAMultiManager'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item $exe.FullName (Join-Path $out 'CGAMultiManager.exe')
+
+          & 'C:\Qt\5.15.2\msvc2019\bin\windeployqt.exe' --release --no-translations `
+              --no-system-d3d-compiler --no-opengl-sw (Join-Path $out 'CGAMultiManager.exe')
+          if ($LASTEXITCODE -ne 0) { throw "windeployqt 失败: $LASTEXITCODE" }
+
+          $redist = Join-Path $env:VCToolsRedistDir 'x86\Microsoft.VC142.CRT'
+          if (Test-Path $redist) {
+            Copy-Item "$redist\*.dll" $out
+            Write-Host "已附 VC 运行库: $redist"
+          } else {
+            Write-Warning "没找到 VC 运行库目录: $redist"
+          }
+
+          Copy-Item '使用说明.txt' $out
+          Compress-Archive -Path $out -DestinationPath 'dist\CGAMultiManager-win32.zip' -Force
+
+          Write-Host '---- 包内文件 ----'
+          Get-ChildItem $out | Select-Object Name, Length | Format-Table -AutoSize
+          Get-ChildItem (Join-Path $out 'platforms') -ErrorAction SilentlyContinue |
+            Select-Object Name | Format-Table -AutoSize
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CGAMultiManager-win32
+          path: dist/CGAMultiManager-win32.zip
+          if-no-files-found: error
+
+      - name: 发 Release 时附上 zip
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/CGAMultiManager-win32.zip
