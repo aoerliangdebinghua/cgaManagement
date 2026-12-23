@@ -1,0 +1,24 @@
+# 构建产物
+*.o
+*.obj
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+ui_*.h
+Makefile
+Makefile.*
+.qmake.stash
+debug/
+release/
+dist/
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.res
+manager-state.json
+*.user
+.vs/
+.vscode/
+.qtc_clangd/
+Thumbs.db
