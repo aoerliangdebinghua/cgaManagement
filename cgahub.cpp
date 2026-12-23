@@ -38,15 +38,20 @@ QNetworkReply *CgaHub::startGet(int port, const QString &path, const QString &ki
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     req.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
                      QNetworkRequest::AlwaysNetwork);
+    // 强制短连接：有的简易 HTTP 服务不回 Content-Length 也不主动关连接，
+    // 客户端会一直等不到 finished，导致「读不到实例」
+    req.setRawHeader("Connection", "close");
 
     QNetworkReply *reply = m_nam.get(req);
     reply->setProperty("port", port);
     reply->setProperty("kind", kind);
+    m_buf.insert(reply, QByteArray());
+    connect(reply, &QNetworkReply::readyRead, this, &CgaHub::onReadyRead);
 
     QTimer *tm = new QTimer(reply);
     tm->setSingleShot(true);
     connect(tm, &QTimer::timeout, reply, &QNetworkReply::abort);
-    tm->start(kind == QStringLiteral("proc") ? 1200 : 3000);
+    tm->start(kind == QStringLiteral("proc") ? 2000 : 4000);
     return reply;
 }
 
@@ -65,6 +70,8 @@ QNetworkReply *CgaHub::startPost(int port, const QString &path, const QString &k
     QNetworkReply *reply = m_nam.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
     reply->setProperty("port", port);
     reply->setProperty("kind", kind);
+    m_buf.insert(reply, QByteArray());
+    connect(reply, &QNetworkReply::readyRead, this, &CgaHub::onReadyRead);
 
     QTimer *tm = new QTimer(reply);
     tm->setSingleShot(true);
@@ -82,7 +89,7 @@ void CgaHub::probe(int port, bool fallback)
 
 void CgaHub::fullScan()
 {
-    if (!m_scanPorts.isEmpty())
+    if (!m_scanPorts.isEmpty() || m_pending > 0)
         return;
 
     m_scanPorts.clear();
@@ -96,7 +103,7 @@ void CgaHub::fullScan()
 
 void CgaHub::refreshKnown()
 {
-    if (!m_scanPorts.isEmpty())
+    if (!m_scanPorts.isEmpty() || m_pending > 0)
         return;      // 正在扫，别叠加
 
     const QList<int> ports = m_inst.keys();
@@ -132,20 +139,30 @@ void CgaHub::finishOne()
         {
             m_emitted = true;
             emit listChanged();
+            emit logLine(QStringLiteral("扫描完成：%1 个实例").arg(m_inst.size()));
         }
         return;
     }
     pumpScan();
 }
 
+void CgaHub::onReadyRead()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply || !m_buf.contains(reply))
+        return;
+    m_buf[reply].append(reply->readAll());
+}
+
 void CgaHub::onReplyFinished(QNetworkReply *reply)
 {
-    reply->deleteLater();
-
     const int port = reply->property("port").toInt();
     const QString kind = reply->property("kind").toString();
     const bool ok = (reply->error() == QNetworkReply::NoError);
-    const QByteArray body = reply->readAll();
+    QByteArray body = m_buf.take(reply);
+    if (body.isEmpty() && ok)
+        body = reply->readAll();
+    reply->deleteLater();
 
     // ---------------- 命令回执 ----------------
     if (kind == QStringLiteral("action") || kind == QStringLiteral("setaccount"))
@@ -209,12 +226,21 @@ void CgaHub::onReplyFinished(QNetworkReply *reply)
 
     // ---------------- 状态 ----------------
     const QJsonDocument doc = QJsonDocument::fromJson(body);
-    if (ok && doc.isObject() && doc.object().contains(QStringLiteral("errcode")))
+    if (doc.isObject() && doc.object().contains(QStringLiteral("errcode")))
     {
         m_inst.insert(port, parseInstance(port, doc.object()));
         m_failCount.remove(port);
         finishOne();
         return;
+    }
+
+    // 只有真的收到过东西才记日志，避免扫 1000 个空端口刷屏
+    if (!body.isEmpty())
+    {
+        emit logLine(QStringLiteral("%1 有响应但不是能解析的 JSON（%2）：%3")
+                         .arg(port)
+                         .arg(reply->errorString())
+                         .arg(QString::fromUtf8(body.left(80))));
     }
 
     // 读不到状态，退回旧接口探测（这次不结束，等 fallback 回执）

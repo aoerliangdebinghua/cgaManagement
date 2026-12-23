@@ -6,6 +6,8 @@
 #include <QStringList>
 #include <QVector>
 #include <QTimer>
+#include <QList>
+#include <QHash>
 
 #include "cgadata.h"
 
@@ -47,6 +49,9 @@ private:
         QComboBox *scriptSel = 0;
         QSpinBox *lineSpin = 0;
         QComboBox *delaySel = 0;
+        QCheckBox *chkRestart = 0;   // 三态：空=关 / 方块=仅平时 / 对勾=含战斗
+        QCheckBox *chkIdle = 0;      // 静止时自动重启
+        QSpinBox *idleSpin = 0;      // 静止判定秒数
         QWidget *ruleBox = 0;
         QVBoxLayout *ruleLayout = 0;
         QLabel *preview = 0;
@@ -71,7 +76,40 @@ private:
 
     QStringList tableSelectedNames() const;
     QVector<int> tableSelectedPorts() const;
-    void tableOps(const QString &act);
+
+    // 行内操作（每行末尾的按钮）
+    QWidget *makeRowActions(int port);
+    void restartPort(int port);
+    void stopPort(int port);
+    void setLinePort(int port);
+    void logoutPort(int port);
+    void addPortToQueue(int port, const QString &qid);
+    void removePortFromQueues(int port);
+    void addNameToQueue(const QString &qid, const QString &name);
+    void removeNameFromQueue(const QString &qid, const QString &name);
+
+    // 静止判定 + 等待静止后再执行
+    struct IdleRec
+    {
+        QString pos;
+        qint64 since = 0;
+    };
+    struct PendingOp
+    {
+        int port = 0;
+        QString name;
+        QString act;
+        QString path;
+        int delay = 1500;
+        bool restart = false;
+        int idleSec = 5;
+        bool waitNoBattle = false;   // 只在非战斗时执行（仅平时）
+        qint64 queuedAt = 0;
+    };
+    void trackIdle();
+    void processPending();
+    void runScriptOps(const QVector<int> &ports, const QString &act,
+                      const QString &path, int delay, bool alsoRestart);
 
     int queueMinLevel(const QString &qid, bool *ok, QString *why) const;
     QString targetScript(const QString &qid, int minLevel) const;
@@ -98,6 +136,12 @@ private:
     QMap<QString, QVector<Rule> > m_rules;
     QMap<QString, bool> m_auto;
     QMap<QString, bool> m_collapsed;
+
+    QHash<QString, QStringList> m_qtexts;   // 各队列上次渲染的文字，未变化就不重建行（避免按钮被刷新吃掉）
+    QHash<int, IdleRec> m_idle;
+    QList<PendingOp> m_pending;
+
+    QList<int> m_rowPorts;   // 表格当前每行对应的 GUI 端口，用于判断是否需要重建行
 
     QString m_scriptRoot;
     QStringList m_scripts;

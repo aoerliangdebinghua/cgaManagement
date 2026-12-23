@@ -40,6 +40,11 @@ struct ScriptInfo
     QString path;
     QString name;      // 文件名（比较「是否已经是目标脚本」用）
     bool running = false;
+
+    // CGA 脚本页自己的三个开关（GetStatus 里就带）
+    int autorestart = 0;      // 0 关 / 1 仅普通状态 / 2 普通和战斗中
+    bool freezestop = false;  // 静止时自动重启
+    int freezeduration = 0;   // 静止多少秒算静止
 };
 
 struct AccountShort
@@ -163,6 +168,9 @@ inline Instance parseInstance(int port, const QJsonObject &o)
     const QJsonObject sc = o.value("script").toObject();
     inst.script.path = sc.value("path").toString();
     inst.script.running = sc.value("running").toBool();
+    inst.script.autorestart = sc.value("autorestart").toInt();
+    inst.script.freezestop = sc.value("freezestop").toBool();
+    inst.script.freezeduration = sc.value("freezeduration").toInt();
     if (!inst.script.path.isEmpty())
         inst.script.name = QFileInfo(inst.script.path).fileName();
 

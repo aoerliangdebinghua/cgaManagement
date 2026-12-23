@@ -6,6 +6,7 @@
 #include <QQueue>
 #include <QVector>
 #include <QJsonObject>
+#include <QByteArray>
 #include <QNetworkAccessManager>
 #include <QTimer>
 #include <QPointer>
@@ -55,11 +56,13 @@ private:
     QNetworkReply *startPost(int port, const QString &path, const QString &kind,
                              const QJsonObject &body);
     void probe(int port, bool fallback);
+    void onReadyRead();
     void finishOne();
 
     QNetworkAccessManager m_nam;
     QHash<int, Instance> m_inst;
     QHash<int, int> m_failCount;      // 连续失败次数，>=3 才从列表移除
+    QHash<QNetworkReply *, QByteArray> m_buf;   // 边收边攒，超时/被中断也能拿到已到字节
 
     QQueue<int> m_scanPorts;
     int m_scanActive = 0;

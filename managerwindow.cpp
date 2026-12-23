@@ -8,6 +8,8 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QToolButton>
+#include <QMenu>
+#include <QAction>
 #include <QTableWidget>
 #include <QHeaderView>
 #include <QListWidget>
@@ -40,19 +42,33 @@
 static const int kColStatus = 0;
 static const int kColPort = 1;
 static const int kColAcc = 2;
-static const int kColLine = 3;
-static const int kColName = 4;
-static const int kColLv = 5;
-static const int kColPet = 6;
-static const int kColPetLv = 7;
-static const int kColTeam = 8;
-static const int kColMap = 9;
-static const int kColScript = 10;
-static const int kColCount = 11;
+static const int kColGid = 3;
+static const int kColLine = 4;
+static const int kColName = 5;
+static const int kColLv = 6;
+static const int kColPet = 7;
+static const int kColPetLv = 8;
+static const int kColTeam = 9;
+static const int kColMap = 10;
+static const int kColScript = 11;
+static const int kColAction = 12;
+static const int kColCount = 13;
 
 static QString statePath()
 {
     return QCoreApplication::applicationDirPath() + QStringLiteral("/manager-state.json");
+}
+
+static QPushButton *mkSmallBtn(QWidget *parent, const QString &text)
+{
+    QPushButton *b = new QPushButton(text, parent);
+    b->setFixedHeight(22);
+    b->setFocusPolicy(Qt::NoFocus);
+    QFont f = b->font();
+    f.setPointSize(8);
+    b->setFont(f);
+    b->setStyleSheet(QStringLiteral("QPushButton{padding:0 5px;}"));
+    return b;
 }
 
 static QTableWidgetItem *mkItem(const QString &text)
@@ -66,7 +82,7 @@ static QTableWidgetItem *mkItem(const QString &text)
 ManagerWindow::ManagerWindow(QWidget *parent)
     : QMainWindow(parent)
 {
-    setWindowTitle(QStringLiteral("CGA 多开管理器 v1.0"));
+    setWindowTitle(QStringLiteral("CGA 多开管理器 v1.2"));
     resize(1400, 940);
     setMinimumSize(1080, 680);
 
@@ -79,7 +95,6 @@ ManagerWindow::ManagerWindow(QWidget *parent)
     loadState();
     reloadScripts();
     refreshScriptCombos();
-    rebuildRules(QStringLiteral("pet"));
     rebuildRules(QStringLiteral("lv"));
 
     refreshTable();
@@ -116,8 +131,6 @@ void ManagerWindow::buildUi()
     buildTopBar(root);
     buildTableSection();
 
-    buildQueueSection(QStringLiteral("pet"),
-                      QStringLiteral("练宠队列（按出战宠物最低等级）"), true, true);
     buildQueueSection(QStringLiteral("lv"),
                       QStringLiteral("练级队列（按角色与出战宠物最低等级）"), true, true);
     buildQueueSection(QStringLiteral("chore"),
@@ -137,8 +150,7 @@ void ManagerWindow::buildUi()
     ql->setContentsMargins(0, 0, 0, 0);
     ql->setSpacing(6);
 
-    const QStringList ids = QStringList() << QStringLiteral("pet")
-                                          << QStringLiteral("lv")
+    const QStringList ids = QStringList() << QStringLiteral("lv")
                                           << QStringLiteral("chore");
     for (int i = 0; i < ids.size(); ++i)
     {
@@ -223,7 +235,6 @@ void ManagerWindow::buildTopBar(QVBoxLayout *root)
         m_scriptRoot = d;
         reloadScripts();
         refreshScriptCombos();
-        rebuildRules(QStringLiteral("pet"));
         rebuildRules(QStringLiteral("lv"));
         saveState();
     });
@@ -242,9 +253,10 @@ void ManagerWindow::buildTableSection()
     m_table->setColumnCount(kColCount);
     QStringList heads;
     heads << QStringLiteral("状态") << QStringLiteral("端口") << QStringLiteral("帐号")
-          << QStringLiteral("线路") << QStringLiteral("角色") << QStringLiteral("等级")
-          << QStringLiteral("出战宠物") << QStringLiteral("宠等") << QStringLiteral("队伍")
-          << QStringLiteral("地图") << QStringLiteral("脚本");
+          << QStringLiteral("子账号") << QStringLiteral("线路") << QStringLiteral("角色")
+          << QStringLiteral("等级") << QStringLiteral("出战宠物") << QStringLiteral("宠等")
+          << QStringLiteral("队伍") << QStringLiteral("地图") << QStringLiteral("脚本")
+          << QStringLiteral("操作");
     m_table->setHorizontalHeaderLabels(heads);
     m_table->verticalHeader()->setVisible(false);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -254,7 +266,7 @@ void ManagerWindow::buildTableSection()
     m_table->horizontalHeader()->setStretchLastSection(true);
     for (int c = 0; c < kColCount; ++c)
     {
-        if (c == kColName || c == kColPet || c == kColMap || c == kColScript)
+        if (c == kColGid || c == kColName || c == kColPet || c == kColMap || c == kColScript)
             m_table->horizontalHeader()->setSectionResizeMode(c, QHeaderView::Interactive);
         else
             m_table->horizontalHeader()->setSectionResizeMode(c, QHeaderView::ResizeToContents);
@@ -262,41 +274,14 @@ void ManagerWindow::buildTableSection()
     m_table->setColumnWidth(kColName, 110);
     m_table->setColumnWidth(kColPet, 120);
     m_table->setColumnWidth(kColMap, 170);
-    m_table->setColumnWidth(kColScript, 200);
+    m_table->setColumnWidth(kColScript, 190);
+    m_table->setColumnWidth(kColGid, 130);
+    m_table->horizontalHeader()->setSectionResizeMode(kColAction, QHeaderView::Fixed);
+    m_table->setColumnWidth(kColAction, 268);
+    m_table->verticalHeader()->setDefaultSectionSize(26);
     m_table->setMinimumHeight(230);
     cl->addWidget(m_table, 1);
 
-    QWidget *btns = new QWidget(c);
-    QHBoxLayout *bh = new QHBoxLayout(btns);
-    bh->setContentsMargins(0, 0, 0, 0);
-    bh->setSpacing(6);
-
-    QPushButton *toPet = new QPushButton(QStringLiteral("加入 练宠队列"), btns);
-    QPushButton *toLv = new QPushButton(QStringLiteral("加入 练级队列"), btns);
-    QPushButton *toChore = new QPushButton(QStringLiteral("加入 杂务队列"), btns);
-    QPushButton *restart = new QPushButton(QStringLiteral("重启脚本"), btns);
-    QPushButton *stop = new QPushButton(QStringLiteral("停止脚本"), btns);
-    QPushButton *line = new QPushButton(QStringLiteral("改线路"), btns);
-    QPushButton *logout = new QPushButton(QStringLiteral("登出"), btns);
-
-    bh->addWidget(toPet);
-    bh->addWidget(toLv);
-    bh->addWidget(toChore);
-    bh->addSpacing(12);
-    bh->addWidget(restart);
-    bh->addWidget(stop);
-    bh->addWidget(line);
-    bh->addWidget(logout);
-    bh->addStretch(1);
-    cl->addWidget(btns, 0);
-
-    connect(toPet, &QPushButton::clicked, this, [this]() { addSelected(QStringLiteral("pet")); });
-    connect(toLv, &QPushButton::clicked, this, [this]() { addSelected(QStringLiteral("lv")); });
-    connect(toChore, &QPushButton::clicked, this, [this]() { addSelected(QStringLiteral("chore")); });
-    connect(restart, &QPushButton::clicked, this, [this]() { tableOps(QStringLiteral("restart")); });
-    connect(stop, &QPushButton::clicked, this, [this]() { tableOps(QStringLiteral("stop")); });
-    connect(line, &QPushButton::clicked, this, [this]() { tableOps(QStringLiteral("line")); });
-    connect(logout, &QPushButton::clicked, this, [this]() { tableOps(QStringLiteral("logout")); });
 }
 
 void ManagerWindow::buildQueueSection(const QString &id,
@@ -357,6 +342,24 @@ void ManagerWindow::buildQueueSection(const QString &id,
     v->delaySel->addItem(QStringLiteral("延迟 3 秒"), 3000);
     v->delaySel->setCurrentIndex(2);
 
+    v->chkRestart = new QCheckBox(ops);
+    v->chkRestart->setTristate(true);
+    v->chkRestart->setToolTip(QStringLiteral(
+        "换脚本之后要不要紧接着「重新载入并重启」（点一下循环三种状态）：\n"
+        "空框   = 不重启，只换脚本\n"
+        "方块   = 仅平时重启：不在战斗中才重启，战斗中会排队等打完\n"
+        "对勾   = 含战斗重启：战斗中也直接重启"));
+    v->chkRestart->setCheckState(Qt::PartiallyChecked);
+
+    v->chkIdle = new QCheckBox(QStringLiteral("静止时自动重启"), ops);
+    v->chkIdle->setToolTip(QStringLiteral("勾上后不立刻执行，等角色站住不动、且不在战斗里，再换脚本并重启（更安全，不容易卡住）"));
+
+    v->idleSpin = new QSpinBox(ops);
+    v->idleSpin->setRange(1, 120);
+    v->idleSpin->setValue(5);
+    v->idleSpin->setSuffix(QStringLiteral(" 秒"));
+    v->idleSpin->setEnabled(false);
+
     QPushButton *doSel = new QPushButton(QStringLiteral("对选中执行"), ops);
     QPushButton *doAll = new QPushButton(QStringLiteral("对全队列执行"), ops);
 
@@ -365,6 +368,10 @@ void ManagerWindow::buildQueueSection(const QString &id,
     oh->addWidget(new QLabel(QStringLiteral("线"), ops));
     oh->addWidget(v->lineSpin);
     oh->addWidget(v->delaySel);
+    oh->addWidget(v->chkRestart);
+    oh->addWidget(v->chkIdle);
+    oh->addWidget(new QLabel(QStringLiteral("静止"), ops));
+    oh->addWidget(v->idleSpin);
     oh->addWidget(doSel);
     oh->addWidget(doAll);
     cl->addWidget(ops);
@@ -424,6 +431,24 @@ void ManagerWindow::buildQueueSection(const QString &id,
                                  || a == QStringLiteral("start"));
         v->lineSpin->setEnabled(a == QStringLiteral("line"));
     });
+    connect(v->chkRestart, &QCheckBox::stateChanged, this, [this, v](int st) {
+        if (st == Qt::Unchecked)
+            v->chkRestart->setText(QStringLiteral("自动重启（关）"));
+        else if (st == Qt::PartiallyChecked)
+            v->chkRestart->setText(QStringLiteral("自动重启（仅平时）"));
+        else
+            v->chkRestart->setText(QStringLiteral("自动重启（含战斗）"));
+        saveState();
+    });
+    v->chkRestart->setText(QStringLiteral("自动重启（仅平时）"));
+    connect(v->chkIdle, &QCheckBox::toggled, this, [this, id, v](bool on) {
+        v->idleSpin->setEnabled(on);
+        if (on && v->chkRestart->checkState() == Qt::Unchecked)
+            v->chkRestart->setCheckState(Qt::PartiallyChecked);   // 勾了静止重启，自动重启至少要「仅平时」
+        saveState();
+    });
+    connect(v->idleSpin, static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged),
+            this, [this](int) { saveState(); });
     connect(doSel, &QPushButton::clicked, this, [this, id]() { runOps(id, false); });
     connect(doAll, &QPushButton::clicked, this, [this, id]() { runOps(id, true); });
     connect(v->list, &QListWidget::itemDoubleClicked, this, [this, id](QListWidgetItem *) {
@@ -466,8 +491,17 @@ void ManagerWindow::refreshTable()
     QList<int> ports = all.keys();
     std::sort(ports.begin(), ports.end());
 
+    // 只有在实例集合变化时才重建行与行内按钮；否则每 3 秒重建会吃掉点击
+    const bool rebuild = (ports != m_rowPorts);
+
     m_table->setUpdatesEnabled(false);
-    m_table->setRowCount(ports.size());
+    if (rebuild)
+    {
+        m_table->setRowCount(ports.size());
+        m_rowPorts = ports;
+        for (int r = 0; r < ports.size(); ++r)
+            m_table->setCellWidget(r, kColAction, makeRowActions(ports.at(r)));
+    }
 
     for (int r = 0; r < ports.size(); ++r)
     {
@@ -501,6 +535,12 @@ void ManagerWindow::refreshTable()
         m_table->setItem(r, kColAcc, mkItem(in.account.user.isEmpty()
                                                 ? QStringLiteral("—")
                                                 : in.account.user));
+        QTableWidgetItem *itGid = mkItem(in.account.gid.isEmpty()
+                                             ? QStringLiteral("—")
+                                             : in.account.gid);
+        if (in.account.gid.isEmpty())
+            itGid->setForeground(QColor(0x99, 0x99, 0x99));
+        m_table->setItem(r, kColGid, itGid);
         m_table->setItem(r, kColLine, mkItem(in.player.line > 0
                                                  ? QString::number(in.player.line)
                                                  : QStringLiteral("—")));
@@ -518,10 +558,10 @@ void ManagerWindow::refreshTable()
         m_table->setItem(r, kColLv, mkItem(in.player.level > 0
                                                ? QString::number(in.player.level)
                                                : QStringLiteral("—")));
-        m_table->setItem(r, kColPet, mkItem(in.pet.name.isEmpty()
-                                                ? QStringLiteral("—")
-                                                : in.pet.name));
-        m_table->setItem(r, kColPetLv, mkItem(in.pet.level > 0
+        const bool hasPet = !in.pet.name.isEmpty() && in.pet.out;
+        m_table->setItem(r, kColPet, mkItem(hasPet ? in.pet.name
+                                                   : QStringLiteral("（未出战）")));
+        m_table->setItem(r, kColPetLv, mkItem(hasPet && in.pet.level > 0
                                                   ? QString::number(in.pet.level)
                                                   : QStringLiteral("—")));
 
@@ -553,8 +593,9 @@ void ManagerWindow::refreshTable()
 
     m_table->setUpdatesEnabled(true);
 
-    if (!keep.isEmpty())
+    if (!keep.isEmpty() && m_table->selectionModel())
     {
+        m_table->clearSelection();
         for (int r = 0; r < m_table->rowCount(); ++r)
         {
             QTableWidgetItem *nm = m_table->item(r, kColName);
@@ -579,6 +620,68 @@ void ManagerWindow::refreshQueues()
         if (!v || !v->list)
             continue;
 
+        // 先把这一队列每一行要显示的文字算出来
+        QStringList texts;
+        const QStringList names = m_qnames.value(ids.at(qi));
+        for (int i = 0; i < names.size(); ++i)
+        {
+            const QString name = names.at(i);
+            Instance in;
+            if (!instanceByName(name, &in))
+            {
+                texts.append(name + QStringLiteral("  （未找到实例）"));
+                continue;
+            }
+
+            QString text = name;
+            if (in.player.level > 0)
+                text += QStringLiteral("  Lv%1").arg(in.player.level);
+            if (!in.pet.name.isEmpty() && in.pet.out)
+                text += QStringLiteral("  ·  %1 Lv%2").arg(in.pet.name).arg(in.pet.level);
+            else
+                text += QStringLiteral("  ·  未出战宠");
+            if (in.player.line > 0)
+                text += QStringLiteral("  ·  线%1").arg(in.player.line);
+
+            if (in.script.name.isEmpty())
+                text += QStringLiteral("  ·  脚本：未装载");
+            else
+                text += QStringLiteral("  ·  脚本：%1（%2）")
+                            .arg(in.script.name,
+                                 in.script.running ? QStringLiteral("运行中")
+                                                   : QStringLiteral("已停止"));
+
+            // CGA 脚本页自己的开关状态
+            QString ar;
+            if (in.script.autorestart <= 0)
+                ar = QStringLiteral("关");
+            else if (in.script.autorestart == 1)
+                ar = QStringLiteral("仅平时");
+            else
+                ar = QStringLiteral("含战斗");
+            text += QStringLiteral("  ·  自动重启：%1").arg(ar);
+            if (in.script.freezestop)
+                text += QStringLiteral("  ·  静止重启：%1秒").arg(in.script.freezeduration);
+            else
+                text += QStringLiteral("  ·  静止重启：关");
+
+            if (in.inbattle)
+                text += QStringLiteral("  [战斗中]");
+            for (int k = 0; k < m_pending.size(); ++k)
+            {
+                if (m_pending.at(k).port == in.guiport)
+                {
+                    text += QStringLiteral("  [等静止]");
+                    break;
+                }
+            }
+            texts.append(text);
+        }
+
+        // 文字没变就完全不动（否则每 3 秒重建会把行尾按钮和选中状态冲掉）
+        if (m_qtexts.value(ids.at(qi)) == texts && v->list->count() == texts.size())
+            continue;
+
         QStringList keep;
         const QList<QListWidgetItem *> sel = v->list->selectedItems();
         for (int i = 0; i < sel.size(); ++i)
@@ -586,45 +689,60 @@ void ManagerWindow::refreshQueues()
 
         v->list->clear();
 
-        const QStringList names = m_qnames.value(ids.at(qi));
-        for (int i = 0; i < names.size(); ++i)
+        for (int i = 0; i < texts.size(); ++i)
         {
             const QString name = names.at(i);
-            Instance in;
-            QString text;
-            if (instanceByName(name, &in))
-            {
-                text = name;
-                if (in.player.level > 0)
-                    text += QStringLiteral("  Lv%1").arg(in.player.level);
-                if (!in.pet.name.isEmpty())
-                    text += QStringLiteral("  ·  %1 Lv%2").arg(in.pet.name).arg(in.pet.level);
-                if (in.player.line > 0)
-                    text += QStringLiteral("  ·  线%1").arg(in.player.line);
-                if (!in.script.name.isEmpty())
-                    text += QStringLiteral("  ·  %1%2").arg(in.script.name,
-                        in.script.running ? QStringLiteral(" ●") : QStringLiteral(" ○"));
-                if (in.inbattle)
-                    text += QStringLiteral("  [战斗中]");
-            }
-            else
-            {
-                text = name + QStringLiteral("  （未找到实例）");
-            }
-
-            QListWidgetItem *it = new QListWidgetItem(text, v->list);
+            QListWidgetItem *it = new QListWidgetItem(v->list);
             it->setData(Qt::UserRole, name);
+
+            QWidget *row = new QWidget(v->list);
+            QHBoxLayout *rh = new QHBoxLayout(row);
+            rh->setContentsMargins(4, 0, 2, 0);
+            rh->setSpacing(4);
+
+            QLabel *lab = new QLabel(texts.at(i), row);
+            lab->setAttribute(Qt::WA_TransparentForMouseEvents, true);   // 点文字仍然算选行
+            QToolButton *out = new QToolButton(row);
+            out->setText(QStringLiteral("移出"));
+            out->setToolTip(QStringLiteral("把这个角色移出本队列"));
+            out->setFixedHeight(20);
+            out->setFocusPolicy(Qt::NoFocus);
+            QFont of = out->font();
+            of.setPointSize(8);
+            out->setFont(of);
+            out->setStyleSheet(QStringLiteral("QToolButton{padding:0 5px;}"));
+            connect(out, &QToolButton::clicked, this,
+                    [this, qid = ids.at(qi), name]() { removeNameFromQueue(qid, name); });
+
+            rh->addWidget(lab, 1);
+            rh->addWidget(out, 0);
+
+            Instance in;
             if (!instanceByName(name, &in))
-                it->setForeground(QColor(0x99, 0x99, 0x99));
+                lab->setStyleSheet(QStringLiteral("color:#999;"));
+            v->list->setItemWidget(it, row);
+            it->setSizeHint(row->sizeHint());
             if (keep.contains(name))
                 it->setSelected(true);
         }
+
+        m_qtexts.insert(ids.at(qi), texts);
     }
+}
+
+void ManagerWindow::removeNameFromQueue(const QString &qid, const QString &name)
+{
+    m_qnames[qid].removeAll(name);
+    m_qtexts.remove(qid);
+    refreshQueues();
+    updateBadges();
+    saveState();
+    logMsg(QStringLiteral("%1 已移出 %2 队列").arg(name).arg(qid));
 }
 
 void ManagerWindow::updateBadges()
 {
-    const QStringList ids = QStringList() << QStringLiteral("pet") << QStringLiteral("lv");
+    const QStringList ids = QStringList() << QStringLiteral("lv");
     for (int i = 0; i < ids.size(); ++i)
     {
         QueueView *v = m_queues.value(ids.at(i));
@@ -719,36 +837,18 @@ void ManagerWindow::addSelected(const QString &qid)
     const QStringList names = tableSelectedNames();
     if (names.isEmpty())
     {
-        logMsg(QStringLiteral("先在总列表里选中角色"));
+        logMsg(QStringLiteral("先在总列表里选中角色，或者直接点行末的「入队」"));
         return;
     }
 
-    QStringList &mine = m_qnames[qid];
-    QStringList others;
-    others << QStringLiteral("pet") << QStringLiteral("lv") << QStringLiteral("chore");
-    others.removeAll(qid);
-
-    int added = 0;
     for (int i = 0; i < names.size(); ++i)
-    {
-        const QString n = names.at(i);
-        // 一个角色只允许在一个队列里
-        for (int k = 0; k < others.size(); ++k)
-        {
-            QStringList &ol = m_qnames[others.at(k)];
-            ol.removeAll(n);
-        }
-        if (!mine.contains(n))
-        {
-            mine.append(n);
-            ++added;
-        }
-    }
+        addNameToQueue(qid, names.at(i));
 
+    m_qtexts.remove(qid);
     refreshQueues();
     updateBadges();
     saveState();
-    logMsg(QStringLiteral("加入 %1 队列：%2 个角色").arg(qid).arg(added));
+    logMsg(QStringLiteral("加入 %1 队列：%2 个角色").arg(qid).arg(names.size()));
 }
 
 void ManagerWindow::removeSelected(const QString &qid)
@@ -769,6 +869,7 @@ void ManagerWindow::removeSelected(const QString &qid)
     for (int i = 0; i < kill.size(); ++i)
         mine.removeAll(kill.at(i));
 
+    m_qtexts.remove(qid);
     refreshQueues();
     updateBadges();
     saveState();
@@ -808,6 +909,7 @@ void ManagerWindow::runOps(const QString &qid, bool all)
         QStringList &mine = m_qnames[qid];
         for (int i = 0; i < names.size(); ++i)
             mine.removeAll(names.at(i));
+        m_qtexts.remove(qid);
         refreshQueues();
         updateBadges();
         saveState();
@@ -870,12 +972,14 @@ void ManagerWindow::runOps(const QString &qid, bool all)
 
     // 脚本类
     QVector<int> ports;
+    QStringList portNames;
     for (int i = 0; i < names.size(); ++i)
     {
         Instance in;
         if (!instanceByName(names.at(i), &in) || in.legacy)
             continue;
         ports.append(in.guiport);
+        portNames.append(names.at(i));
     }
     if (ports.isEmpty())
     {
@@ -883,58 +987,362 @@ void ManagerWindow::runOps(const QString &qid, bool all)
         return;
     }
 
-    QJsonObject p;
     const QString scriptPath = v->scriptSel->currentData().toString();
-    if (act == QStringLiteral("load") || act == QStringLiteral("restart")
-        || act == QStringLiteral("start"))
+    if ((act == QStringLiteral("load") || act == QStringLiteral("restart")
+         || act == QStringLiteral("start"))
+        && scriptPath.isEmpty())
     {
-        if (scriptPath.isEmpty())
-        {
-            logMsg(QStringLiteral("先在上面选一个脚本（脚本列表来自「脚本目录」）"));
-            return;
-        }
-        p.insert(QStringLiteral("path"), scriptPath);
+        logMsg(QStringLiteral("先在上面选一个脚本（脚本列表来自「脚本目录」）"));
+        return;
     }
-    p.insert(QStringLiteral("delay"), v->delaySel->currentData().toInt());
 
-    m_hub->enqueueActions(ports, act, p);
+    const int delay = v->delaySel->currentData().toInt();
+    int restartMode = 0;
+    if (v->chkRestart)
+    {
+        const Qt::CheckState st = v->chkRestart->checkState();
+        restartMode = (st == Qt::Checked) ? 2 : (st == Qt::PartiallyChecked ? 1 : 0);
+    }
+    const bool alsoRestart = restartMode > 0;
+    const bool onlyIdleState = (restartMode == 1);   // 仅平时：战斗中不重启
+    const bool idleWait = v->chkIdle && v->chkIdle->isChecked();
+    const int idleSec = v->idleSpin ? v->idleSpin->value() : 5;
+
+    // 同一批实例的旧排队先清掉
+    for (int i = m_pending.size() - 1; i >= 0; --i)
+    {
+        if (ports.contains(m_pending.at(i).port))
+            m_pending.removeAt(i);
+    }
+
+    // 需要排队的两种情形：
+    //  a) 勾了「静止时自动重启」→ 全体等静止
+    //  b) 「自动重启：仅平时」但有人正在战斗 → 这几个等战斗结束
+    QVector<int> waitPorts;
+    QStringList waitNames;
+    QVector<int> nowPorts;
+    for (int i = 0; i < ports.size(); ++i)
+    {
+        Instance in = m_hub->instanceByPort(ports.at(i));
+        const bool needWait = idleWait || (onlyIdleState && in.inbattle);
+        if (needWait)
+        {
+            waitPorts.append(ports.at(i));
+            waitNames.append(portNames.at(i));
+        }
+        else
+        {
+            nowPorts.append(ports.at(i));
+        }
+    }
+
+    if (!waitPorts.isEmpty())
+    {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        for (int i = 0; i < waitPorts.size(); ++i)
+        {
+            PendingOp op;
+            op.port = waitPorts.at(i);
+            op.name = waitNames.at(i);
+            op.act = act;
+            op.path = scriptPath;
+            op.delay = delay;
+            op.restart = alsoRestart;
+            op.idleSec = idleWait ? idleSec : 0;      // 只在「静止时自动重启」才要求静止
+            op.waitNoBattle = true;
+            op.queuedAt = now;
+            m_pending.append(op);
+        }
+        if (idleWait)
+            logMsg(QStringLiteral("%1 个实例已排队：等角色静止 %2 秒、且不在战斗中，再执行「%3」")
+                       .arg(waitPorts.size()).arg(idleSec).arg(act));
+        else
+            logMsg(QStringLiteral("%1 个实例正在战斗，已排队等打完再执行「%2」")
+                       .arg(waitPorts.size()).arg(act));
+        refreshQueues();
+    }
+
+    if (!nowPorts.isEmpty())
+        runScriptOps(nowPorts, act, scriptPath, delay, alsoRestart);
+    else if (waitPorts.isEmpty())
+        logMsg(QStringLiteral("没有可下发的实例"));
 }
 
-void ManagerWindow::tableOps(const QString &act)
+void ManagerWindow::runScriptOps(const QVector<int> &ports, const QString &act,
+                                 const QString &path, int delay, bool alsoRestart)
 {
-    const QVector<int> ports = tableSelectedPorts();
     if (ports.isEmpty())
-    {
-        logMsg(QStringLiteral("先在总列表里选中角色"));
         return;
-    }
-
-    if (act == QStringLiteral("line"))
-    {
-        bool ok = false;
-        const int line = QInputDialog::getInt(this, QStringLiteral("改线路"),
-                                              QStringLiteral("目标线路（改完自动重新登录）"),
-                                              1, 1, 30, 1, &ok);
-        if (!ok)
-            return;
-        QJsonObject p;
-        p.insert(QStringLiteral("line"), line);
-        p.insert(QStringLiteral("logout"), true);
-        m_hub->enqueueSetAccount(ports, p);
-        return;
-    }
-
-    if (act == QStringLiteral("logout"))
-    {
-        QJsonObject p;
-        p.insert(QStringLiteral("logout"), true);
-        m_hub->enqueueSetAccount(ports, p);
-        return;
-    }
 
     QJsonObject p;
-    p.insert(QStringLiteral("delay"), 1500);
+    if (!path.isEmpty())
+        p.insert(QStringLiteral("path"), path);
+    p.insert(QStringLiteral("delay"), delay);
     m_hub->enqueueActions(ports, act, p);
+
+    // 「自动重启」：换脚本之后紧接着重新载入并重启，避免只装载不运行
+    if (alsoRestart && act != QStringLiteral("restart") && act != QStringLiteral("stop"))
+    {
+        QJsonObject p2;
+        if (!path.isEmpty())
+            p2.insert(QStringLiteral("path"), path);
+        p2.insert(QStringLiteral("delay"), delay);
+        m_hub->enqueueActions(ports, QStringLiteral("restart"), p2);
+    }
+}
+
+void ManagerWindow::trackIdle()
+{
+    const QHash<int, Instance> &all = m_hub->instances();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+
+    QHash<int, Instance>::const_iterator it = all.constBegin();
+    for (; it != all.constEnd(); ++it)
+    {
+        const Instance &in = it.value();
+        const QString pos = QStringLiteral("%1:%2,%3").arg(in.mapname).arg(in.mapx).arg(in.mapy);
+        IdleRec &rec = m_idle[it.key()];
+        const bool reset = (rec.pos != pos) || rec.since == 0 || in.inbattle
+                           || !in.ingame || in.mapname.isEmpty();
+        if (reset)
+        {
+            rec.pos = pos;
+            rec.since = now;
+        }
+    }
+
+    const QList<int> keys = m_idle.keys();
+    for (int i = 0; i < keys.size(); ++i)
+    {
+        if (!all.contains(keys.at(i)))
+            m_idle.remove(keys.at(i));
+    }
+}
+
+void ManagerWindow::processPending()
+{
+    if (m_pending.isEmpty())
+        return;
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    for (int i = m_pending.size() - 1; i >= 0; --i)
+    {
+        const PendingOp op = m_pending.at(i);
+        Instance in = m_hub->instanceByPort(op.port);
+
+        if (in.guiport != op.port)   // 实例没了
+        {
+            m_pending.removeAt(i);
+            logMsg(QStringLiteral("%1 已离线，取消排队").arg(op.name));
+            continue;
+        }
+        if (!in.ingame || in.mapname.isEmpty())
+            continue;                // 还在登录/切图，继续等
+        if (in.inbattle)
+        {
+            if (now - op.queuedAt > 15LL * 60 * 1000)
+            {
+                m_pending.removeAt(i);
+                logMsg(QStringLiteral("%1 一直在战斗，等太久已取消").arg(op.name));
+            }
+            continue;
+        }
+
+        if (op.idleSec <= 0)   // 只等「不在战斗」
+        {
+            m_pending.removeAt(i);
+            logMsg(QStringLiteral("%1 战斗结束，执行「%2」").arg(op.name).arg(op.act));
+            runScriptOps(QVector<int>() << op.port, op.act, op.path, op.delay, op.restart);
+            continue;
+        }
+
+        const qint64 since = m_idle.value(op.port).since;
+        if (since <= 0 || now - since < static_cast<qint64>(op.idleSec) * 1000)
+        {
+            if (now - op.queuedAt > 15LL * 60 * 1000)
+            {
+                m_pending.removeAt(i);
+                logMsg(QStringLiteral("%1 一直没静止，等太久已取消").arg(op.name));
+            }
+            continue;
+        }
+
+        m_pending.removeAt(i);
+        logMsg(QStringLiteral("%1 已静止 %2 秒，执行「%3」").arg(op.name).arg(op.idleSec).arg(op.act));
+        runScriptOps(QVector<int>() << op.port, op.act, op.path, op.delay, op.restart);
+    }
+}
+
+QWidget *ManagerWindow::makeRowActions(int port)
+{
+    QWidget *w = new QWidget(m_table);
+    QHBoxLayout *h = new QHBoxLayout(w);
+    h->setContentsMargins(2, 2, 2, 2);
+    h->setSpacing(3);
+
+    QToolButton *addBtn = new QToolButton(w);
+    addBtn->setText(QStringLiteral("入队"));
+    addBtn->setPopupMode(QToolButton::InstantPopup);
+    addBtn->setFixedHeight(22);
+    addBtn->setFocusPolicy(Qt::NoFocus);
+    QFont af = addBtn->font();
+    af.setPointSize(8);
+    addBtn->setFont(af);
+    addBtn->setStyleSheet(QStringLiteral("QToolButton{padding:0 5px;}"));
+    QMenu *menu = new QMenu(addBtn);
+    QAction *qLv = menu->addAction(QStringLiteral("加入练级队列"));
+    QAction *qChore = menu->addAction(QStringLiteral("加入杂务队列"));
+    menu->addSeparator();
+    QAction *qOut = menu->addAction(QStringLiteral("移出所有队列"));
+    addBtn->setMenu(menu);
+    connect(qLv, &QAction::triggered, this, [this, port]() {
+        addPortToQueue(port, QStringLiteral("lv"));
+    });
+    connect(qChore, &QAction::triggered, this, [this, port]() {
+        addPortToQueue(port, QStringLiteral("chore"));
+    });
+    connect(qOut, &QAction::triggered, this, [this, port]() { removePortFromQueues(port); });
+    h->addWidget(addBtn);
+
+    QPushButton *bRe = mkSmallBtn(w, QStringLiteral("重载"));
+    QPushButton *bStop = mkSmallBtn(w, QStringLiteral("停止"));
+    QPushButton *bLine = mkSmallBtn(w, QStringLiteral("改线"));
+    QPushButton *bOut = mkSmallBtn(w, QStringLiteral("登出"));
+    connect(bRe, &QPushButton::clicked, this, [this, port]() { restartPort(port); });
+    connect(bStop, &QPushButton::clicked, this, [this, port]() { stopPort(port); });
+    connect(bLine, &QPushButton::clicked, this, [this, port]() { setLinePort(port); });
+    connect(bOut, &QPushButton::clicked, this, [this, port]() { logoutPort(port); });
+    h->addWidget(bRe);
+    h->addWidget(bStop);
+    h->addWidget(bLine);
+    h->addWidget(bOut);
+    h->addStretch(1);
+    return w;
+}
+
+void ManagerWindow::restartPort(int port)
+{
+    Instance in = m_hub->instanceByPort(port);
+    if (in.legacy)
+    {
+        logMsg(QStringLiteral("%1 是旧版 CGA，没有控制接口").arg(port));
+        return;
+    }
+    QJsonObject p;
+    p.insert(QStringLiteral("delay"), 1500);
+    m_hub->enqueueActions(QVector<int>() << port, QStringLiteral("restart"), p);
+    logMsg(QStringLiteral("%1（%2）：重新载入并重启当前脚本")
+               .arg(in.player.name.isEmpty() ? QStringLiteral("—") : in.player.name)
+               .arg(port));
+}
+
+void ManagerWindow::stopPort(int port)
+{
+    Instance in = m_hub->instanceByPort(port);
+    if (in.legacy)
+    {
+        logMsg(QStringLiteral("%1 是旧版 CGA，没有控制接口").arg(port));
+        return;
+    }
+    QJsonObject p;
+    m_hub->enqueueActions(QVector<int>() << port, QStringLiteral("stop"), p);
+    logMsg(QStringLiteral("%1（%2）：停止脚本")
+               .arg(in.player.name.isEmpty() ? QStringLiteral("—") : in.player.name)
+               .arg(port));
+}
+
+void ManagerWindow::setLinePort(int port)
+{
+    Instance in = m_hub->instanceByPort(port);
+    if (in.legacy)
+    {
+        logMsg(QStringLiteral("%1 是旧版 CGA，没有控制接口").arg(port));
+        return;
+    }
+    if (in.inbattle)
+    {
+        logMsg(QStringLiteral("%1 正在战斗，等战斗结束再改线").arg(in.player.name));
+        return;
+    }
+    bool ok = false;
+    const int line = QInputDialog::getInt(
+        this, QStringLiteral("改线路"),
+        QStringLiteral("%1 目标线路（改完自动重新登录）")
+            .arg(in.player.name.isEmpty() ? QStringLiteral("该角色") : in.player.name),
+        in.player.line > 0 ? in.player.line : 1, 1, 30, 1, &ok);
+    if (!ok)
+        return;
+    QJsonObject p;
+    p.insert(QStringLiteral("line"), line);
+    p.insert(QStringLiteral("logout"), true);
+    m_hub->enqueueSetAccount(QVector<int>() << port, p);
+    logMsg(QStringLiteral("%1（%2）：改到 %3 线并重新登录")
+               .arg(in.player.name.isEmpty() ? QStringLiteral("—") : in.player.name)
+               .arg(port)
+               .arg(line));
+}
+
+void ManagerWindow::logoutPort(int port)
+{
+    Instance in = m_hub->instanceByPort(port);
+    if (in.legacy)
+    {
+        logMsg(QStringLiteral("%1 是旧版 CGA，没有控制接口").arg(port));
+        return;
+    }
+    if (in.inbattle)
+    {
+        logMsg(QStringLiteral("%1 正在战斗，等战斗结束再登出").arg(in.player.name));
+        return;
+    }
+    QJsonObject p;
+    p.insert(QStringLiteral("logout"), true);
+    m_hub->enqueueSetAccount(QVector<int>() << port, p);
+    logMsg(QStringLiteral("%1（%2）：登出").arg(in.player.name).arg(port));
+}
+
+void ManagerWindow::addPortToQueue(int port, const QString &qid)
+{
+    Instance in = m_hub->instanceByPort(port);
+    if (in.player.name.isEmpty())
+    {
+        logMsg(QStringLiteral("%1 还没读到角色名，等它进到游戏里再试").arg(port));
+        return;
+    }
+    addNameToQueue(qid, in.player.name);
+    m_qtexts.remove(qid);
+    refreshQueues();
+    updateBadges();
+    saveState();
+    logMsg(QStringLiteral("%1 → %2 队列").arg(in.player.name).arg(qid));
+}
+
+void ManagerWindow::removePortFromQueues(int port)
+{
+    Instance in = m_hub->instanceByPort(port);
+    if (in.player.name.isEmpty())
+        return;
+    const QStringList ids = m_qnames.keys();
+    for (int i = 0; i < ids.size(); ++i)
+        m_qnames[ids.at(i)].removeAll(in.player.name);
+    m_qtexts.clear();
+    refreshQueues();
+    updateBadges();
+    saveState();
+    logMsg(QStringLiteral("%1 已移出所有队列").arg(in.player.name));
+}
+
+void ManagerWindow::addNameToQueue(const QString &qid, const QString &name)
+{
+    QStringList others;
+    others << QStringLiteral("lv") << QStringLiteral("chore");
+    others.removeAll(qid);
+    for (int k = 0; k < others.size(); ++k)
+        m_qnames[others.at(k)].removeAll(name);
+
+    QStringList &mine = m_qnames[qid];
+    if (!mine.contains(name))
+        mine.append(name);
 }
 
 // ==================================================================
@@ -972,26 +1380,16 @@ int ManagerWindow::queueMinLevel(const QString &qid, bool *ok, QString *why) con
         }
 
         int lv = 0;
-        if (qid == QStringLiteral("pet"))
+        const bool hasPet = !in.pet.name.isEmpty() && in.pet.out && in.pet.level > 0;
+
+        if (in.player.level <= 0)
         {
-            if (in.pet.name.isEmpty() || in.pet.level <= 0)
-            {
-                ++skipped;
-                continue;
-            }
-            lv = in.pet.level;
+            ++skipped;
+            continue;
         }
-        else
-        {
-            if (in.player.level <= 0)
-            {
-                ++skipped;
-                continue;
-            }
-            lv = in.player.level;
-            if (!in.pet.name.isEmpty() && in.pet.level > 0 && in.pet.level < lv)
-                lv = in.pet.level;   // 高级人物带低级宠，按宠算
-        }
+        lv = in.player.level;
+        if (hasPet && in.pet.level < lv)
+            lv = in.pet.level;   // 高级人物带低级宠，按宠算
 
         if (!got || lv < best)
         {
@@ -1041,7 +1439,7 @@ void ManagerWindow::runAuto()
         return;
     m_inAuto = true;
 
-    const QStringList ids = QStringList() << QStringLiteral("pet") << QStringLiteral("lv");
+    const QStringList ids = QStringList() << QStringLiteral("lv");
     for (int qi = 0; qi < ids.size(); ++qi)
     {
         const QString qid = ids.at(qi);
@@ -1106,7 +1504,7 @@ void ManagerWindow::runAuto()
         m_autoAt.insert(qid, now);
 
         logMsg(QStringLiteral("自动换脚本：%1 队列最低 Lv%2 → %3（%4 个实例）")
-                   .arg(qid == QStringLiteral("pet") ? QStringLiteral("练宠") : QStringLiteral("练级"))
+                   .arg(qid == QStringLiteral("lv") ? QStringLiteral("练级") : qid)
                    .arg(lv)
                    .arg(tgtName)
                    .arg(ports.size()));
@@ -1279,10 +1677,12 @@ void ManagerWindow::onSlowScan()
 
 void ManagerWindow::onListChanged()
 {
+    trackIdle();
     refreshTable();
     refreshQueues();
     updateBadges();
     runAuto();
+    processPending();
 }
 
 void ManagerWindow::onActionDone(int port, bool ok, const QString &msg)
@@ -1306,7 +1706,7 @@ void ManagerWindow::onActionDone(int port, bool ok, const QString &msg)
             {
                 m_autoFailCount = 0;
                 m_autoInFlight = false;
-                const QStringList ids = QStringList() << QStringLiteral("pet") << QStringLiteral("lv");
+                const QStringList ids = QStringList() << QStringLiteral("lv");
                 for (int i = 0; i < ids.size(); ++i)
                 {
                     QueueView *v = m_queues.value(ids.at(i));
@@ -1344,7 +1744,7 @@ void ManagerWindow::saveState()
     QJsonObject root;
 
     QStringList ids;
-    ids << QStringLiteral("pet") << QStringLiteral("lv") << QStringLiteral("chore");
+    ids << QStringLiteral("lv") << QStringLiteral("chore");
 
     QJsonObject qs;
     for (int i = 0; i < ids.size(); ++i)
@@ -1360,7 +1760,7 @@ void ManagerWindow::saveState()
     root.insert(QStringLiteral("queues"), qs);
 
     QJsonObject rs;
-    const QStringList rids = QStringList() << QStringLiteral("pet") << QStringLiteral("lv");
+    const QStringList rids = QStringList() << QStringLiteral("lv");
     for (int i = 0; i < rids.size(); ++i)
     {
         const QVector<Rule> rules = m_rules.value(rids.at(i));
@@ -1387,6 +1787,23 @@ void ManagerWindow::saveState()
         co.insert(ckeys.at(i), m_collapsed.value(ckeys.at(i)));
     root.insert(QStringLiteral("collapsed"), co);
 
+    QJsonObject qo;
+    const QList<QString> okeys = m_queues.keys();
+    for (int i = 0; i < okeys.size(); ++i)
+    {
+        QueueView *v = m_queues.value(okeys.at(i));
+        if (!v || !v->chkRestart)
+            continue;
+        QJsonObject o;
+        const Qt::CheckState st = v->chkRestart->checkState();
+        o.insert(QStringLiteral("restart"),
+                 st == Qt::Checked ? 2 : (st == Qt::PartiallyChecked ? 1 : 0));
+        o.insert(QStringLiteral("idle"), v->chkIdle->isChecked());
+        o.insert(QStringLiteral("idleSec"), v->idleSpin->value());
+        qo.insert(okeys.at(i), o);
+    }
+    root.insert(QStringLiteral("qopts"), qo);
+
     root.insert(QStringLiteral("scriptRoot"), m_scriptRoot);
 
     QFile f(statePath());
@@ -1398,9 +1815,7 @@ void ManagerWindow::saveState()
 
 void ManagerWindow::loadState()
 {
-    m_auto.insert(QStringLiteral("pet"), true);
     m_auto.insert(QStringLiteral("lv"), true);
-    m_collapsed.insert(QStringLiteral("pet"), false);
     m_collapsed.insert(QStringLiteral("lv"), false);
     m_collapsed.insert(QStringLiteral("chore"), false);
     m_collapsed.insert(QStringLiteral("log"), false);
@@ -1459,7 +1874,8 @@ void ManagerWindow::loadState()
         m_scriptRoot = QCoreApplication::applicationDirPath();
 
     // 应用到控件
-    const QStringList qids = QStringList() << QStringLiteral("pet") << QStringLiteral("lv")
+    const QJsonObject qo = root.value(QStringLiteral("qopts")).toObject();
+    const QStringList qids = QStringList() << QStringLiteral("lv")
                                            << QStringLiteral("chore");
     for (int i = 0; i < qids.size(); ++i)
     {
@@ -1470,5 +1886,20 @@ void ManagerWindow::loadState()
             v->autoChk->setChecked(m_auto.value(qids.at(i), true));
         if (v->sec)
             v->sec->setCollapsed(m_collapsed.value(qids.at(i), false));
+
+        if (v->chkRestart)
+        {
+            const QJsonObject o = qo.value(qids.at(i)).toObject();
+            const QJsonValue rv = o.value(QStringLiteral("restart"));
+            int mode = rv.isBool() ? (rv.toBool() ? 2 : 0) : rv.toInt(1);
+            if (mode < 0 || mode > 2)
+                mode = 1;
+            v->chkRestart->setCheckState(mode == 2 ? Qt::Checked
+                                      : (mode == 1 ? Qt::PartiallyChecked : Qt::Unchecked));
+            v->chkIdle->setChecked(o.value(QStringLiteral("idle")).toBool(false));
+            const int sec = o.value(QStringLiteral("idleSec")).toInt(5);
+            v->idleSpin->setValue(sec > 0 ? sec : 5);
+            v->idleSpin->setEnabled(v->chkIdle->isChecked());
+        }
     }
 }

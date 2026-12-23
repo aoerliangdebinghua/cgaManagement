@@ -26,5 +26,5 @@ DISTFILES += \
     编译.bat
 
 msvc: QMAKE_CXXFLAGS += /utf-8
-win32: VERSION = 1.0.0.0
+win32: VERSION = 1.1.0.0
 win32: RC_ICONS = CGAMultiManager.ico
