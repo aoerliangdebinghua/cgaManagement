@@ -33,6 +33,9 @@ public:
     void enqueueActions(const QVector<int> &ports, const QString &action, const QJsonObject &payload);
     // 改帐号/线号/登出
     void enqueueSetAccount(const QVector<int> &ports, const QJsonObject &payload);
+    // 把「自动重启 / 静止重启 / 静止秒数」写回 CGA 脚本页（复用 /cga/ScriptAction 的 load）
+    void enqueueScriptOptions(const QVector<int> &ports, int autorestart,
+                              bool freezestop, int freezeduration);
 
 signals:
     void listChanged();
@@ -56,6 +59,8 @@ private:
     QNetworkReply *startPost(int port, const QString &path, const QString &kind,
                              const QJsonObject &body);
     void probe(int port, bool fallback);
+    void nextTcpProbe();       // 全量扫描第一阶段：只用 QTcpSocket 探端口，不开 HTTP 线程
+    void startHttpStage();     // 第二阶段：只对已开的端口发 HTTP
     void onReadyRead();
     void finishOne();
 
@@ -65,6 +70,12 @@ private:
     QHash<QNetworkReply *, QByteArray> m_buf;   // 边收边攒，超时/被中断也能拿到已到字节
 
     QQueue<int> m_scanPorts;
+    QList<int> m_openPorts;    // TCP 阶段探到有服务在听的端口
+    int m_sockPending = 0;     // 在连的 socket 数
+    int m_tcpTotal = 0;        // 本轮要探的端口总数（进度日志用）
+    int m_tcpDone = 0;
+    bool m_inTcp = false;      // 正在 TCP 阶段
+    bool m_logScanEnd = false; // 只有全量扫描结束才打「扫描完成」，日常刷新不打（避免刷屏）
     int m_scanActive = 0;
     int m_pending = 0;
     bool m_emitted = true;

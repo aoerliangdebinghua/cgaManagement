@@ -111,6 +111,10 @@ private:
     void runScriptOps(const QVector<int> &ports, const QString &act,
                       const QString &path, int delay, bool alsoRestart);
 
+    // 把队列里的「自动重启 / 静止重启 / 静止秒数」写回对应 CGA 的脚本页
+    void scheduleOptionsPush();
+    void pushQueueScriptOptions();
+
     int queueMinLevel(const QString &qid, bool *ok, QString *why) const;
     QString targetScript(const QString &qid, int minLevel) const;
 
@@ -128,6 +132,7 @@ private:
     QPlainTextEdit *m_log = 0;
     QLabel *m_status = 0;
     QCheckBox *m_autoRefresh = 0;
+    QComboBox *m_intervalSel = 0;   // 自动刷新间隔（毫秒）
     QTimer m_fastTimer;
     QTimer m_slowTimer;
 
@@ -150,6 +155,11 @@ private:
     QMap<QString, QString> m_autoScript;
     QMap<QString, qint64> m_autoAt;
     QMap<QString, int> m_autoFail;
+
+    QTimer *m_optTimer = 0;      // 选项写回的去抖定时器（改一下控件不用连发好几次）
+    bool m_optMute = false;
+    bool m_loadingState = false;   // 读盘过程中不要回写状态文件（否则会把没应用的默认值写回去）
+    QString m_autoLastDiag;      // 上次打过的阶段规则诊断，内容没变就不重复打      // 读盘/初始化期间不写回，避免启动就把 CGA 的设置改掉
 
     bool m_inAuto = false;
     bool m_autoInFlight = false;

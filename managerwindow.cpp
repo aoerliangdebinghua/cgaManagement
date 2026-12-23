@@ -91,6 +91,17 @@ ManagerWindow::ManagerWindow(QWidget *parent)
     connect(m_hub, &CgaHub::actionDone, this, &ManagerWindow::onActionDone);
     connect(m_hub, &CgaHub::logLine, this, &ManagerWindow::onLogLine);
 
+    m_optTimer = new QTimer(this);
+    m_optTimer->setSingleShot(true);
+    m_optTimer->setInterval(250);
+    connect(m_optTimer, &QTimer::timeout, this, &ManagerWindow::pushQueueScriptOptions);
+
+    // 定时器要先配好再读盘：loadState() 会把用户存下来的刷新间隔设进来
+    m_fastTimer.setInterval(1000);
+    connect(&m_fastTimer, &QTimer::timeout, this, &ManagerWindow::onAutoRefreshTick);
+    m_slowTimer.setInterval(60000);
+    connect(&m_slowTimer, &QTimer::timeout, this, &ManagerWindow::onSlowScan);
+
     buildUi();
     loadState();
     reloadScripts();
@@ -101,12 +112,7 @@ ManagerWindow::ManagerWindow(QWidget *parent)
     refreshQueues();
     updateBadges();
 
-    m_fastTimer.setInterval(3000);
-    connect(&m_fastTimer, &QTimer::timeout, this, &ManagerWindow::onAutoRefreshTick);
     m_fastTimer.start();
-
-    m_slowTimer.setInterval(60000);
-    connect(&m_slowTimer, &QTimer::timeout, this, &ManagerWindow::onSlowScan);
     m_slowTimer.start();
 
     QTimer::singleShot(400, this, [this]() { m_hub->fullScan(); });
@@ -197,8 +203,19 @@ void ManagerWindow::buildTopBar(QVBoxLayout *root)
 
     QPushButton *scanBtn = new QPushButton(QStringLiteral("全量扫描"), bar);
     QPushButton *reloadBtn = new QPushButton(QStringLiteral("立即刷新"), bar);
-    m_autoRefresh = new QCheckBox(QStringLiteral("自动刷新（3 秒）"), bar);
+    m_autoRefresh = new QCheckBox(QStringLiteral("自动刷新"), bar);
     m_autoRefresh->setChecked(true);
+
+    m_intervalSel = new QComboBox(bar);
+    m_intervalSel->addItem(QStringLiteral("0.2 秒"), 200);
+    m_intervalSel->addItem(QStringLiteral("0.5 秒"), 500);
+    m_intervalSel->addItem(QStringLiteral("1 秒"), 1000);
+    m_intervalSel->addItem(QStringLiteral("2 秒"), 2000);
+    m_intervalSel->addItem(QStringLiteral("3 秒"), 3000);
+    m_intervalSel->setCurrentIndex(2);
+    m_intervalSel->setToolTip(QStringLiteral(
+        "刷新界面里已发现实例的间隔（只对已知端口读状态，不重新扫端口）。\n"
+        "0.2~0.5 秒接近实时；实例多（20 个以上）或机器慢时用 1~2 秒更稳。"));
 
     QPushButton *dirBtn = new QPushButton(QStringLiteral("脚本目录…"), bar);
 
@@ -208,6 +225,7 @@ void ManagerWindow::buildTopBar(QVBoxLayout *root)
     h->addWidget(scanBtn);
     h->addWidget(reloadBtn);
     h->addWidget(m_autoRefresh);
+    h->addWidget(m_intervalSel);
     h->addWidget(dirBtn);
     h->addStretch(1);
     h->addWidget(m_status);
@@ -225,6 +243,12 @@ void ManagerWindow::buildTopBar(QVBoxLayout *root)
             m_fastTimer.start();
         else
             m_fastTimer.stop();
+    });
+    connect(m_intervalSel, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
+            this, [this](int) {
+        const int ms = m_intervalSel->currentData().toInt();
+        m_fastTimer.setInterval(ms > 0 ? ms : 1000);
+        saveState();
     });
     connect(dirBtn, &QPushButton::clicked, this, [this]() {
         const QString d = QFileDialog::getExistingDirectory(
@@ -439,6 +463,7 @@ void ManagerWindow::buildQueueSection(const QString &id,
         else
             v->chkRestart->setText(QStringLiteral("自动重启（含战斗）"));
         saveState();
+        scheduleOptionsPush();   // 立刻同步到对应 CGA 的脚本页
     });
     v->chkRestart->setText(QStringLiteral("自动重启（仅平时）"));
     connect(v->chkIdle, &QCheckBox::toggled, this, [this, id, v](bool on) {
@@ -446,9 +471,10 @@ void ManagerWindow::buildQueueSection(const QString &id,
         if (on && v->chkRestart->checkState() == Qt::Unchecked)
             v->chkRestart->setCheckState(Qt::PartiallyChecked);   // 勾了静止重启，自动重启至少要「仅平时」
         saveState();
+        scheduleOptionsPush();
     });
     connect(v->idleSpin, static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged),
-            this, [this](int) { saveState(); });
+            this, [this](int) { saveState(); scheduleOptionsPush(); });
     connect(doSel, &QPushButton::clicked, this, [this, id]() { runOps(id, false); });
     connect(doAll, &QPushButton::clicked, this, [this, id]() { runOps(id, true); });
     connect(v->list, &QListWidget::itemDoubleClicked, this, [this, id](QListWidgetItem *) {
@@ -1068,6 +1094,55 @@ void ManagerWindow::runOps(const QString &qid, bool all)
         logMsg(QStringLiteral("没有可下发的实例"));
 }
 
+// ==================================================================
+// 脚本选项写回 CGA（自动重启 / 静止重启 / 静止秒数）
+// ==================================================================
+void ManagerWindow::scheduleOptionsPush()
+{
+    if (m_optMute || !m_optTimer)
+        return;
+    m_optTimer->start();   // 250ms 内的连续改动只发一次
+}
+
+void ManagerWindow::pushQueueScriptOptions()
+{
+    const QStringList ids = m_queues.keys();
+    int sent = 0;
+
+    for (int qi = 0; qi < ids.size(); ++qi)
+    {
+        QueueView *v = m_queues.value(ids.at(qi));
+        if (!v || !v->chkRestart)
+            continue;
+
+        QVector<int> ports;
+        const QStringList names = m_qnames.value(ids.at(qi));
+        for (int i = 0; i < names.size(); ++i)
+        {
+            Instance in;
+            if (!instanceByName(names.at(i), &in))
+                continue;
+            if (in.legacy)
+                continue;      // 老版 CGA 没有这个接口
+            ports.append(in.guiport);
+        }
+        if (ports.isEmpty())
+            continue;
+
+        const Qt::CheckState st = v->chkRestart->checkState();
+        const int mode = (st == Qt::Checked) ? 2 : (st == Qt::PartiallyChecked ? 1 : 0);
+        const bool fz = v->chkIdle && v->chkIdle->isChecked();
+        // CGA 的静止时长只认 10~600 秒，管理器自己用 1~120，发给 CGA 前夹一下
+        const int fd = qBound(10, v->idleSpin ? v->idleSpin->value() : 60, 600);
+
+        m_hub->enqueueScriptOptions(ports, mode, fz, fd);
+        sent += ports.size();
+    }
+
+    if (sent > 0)
+        logMsg(QStringLiteral("已把队列里的启动选项写回 %1 个 CGA").arg(sent));
+}
+
 void ManagerWindow::runScriptOps(const QVector<int> &ports, const QString &act,
                                  const QString &path, int delay, bool alsoRestart)
 {
@@ -1439,75 +1514,148 @@ void ManagerWindow::runAuto()
         return;
     m_inAuto = true;
 
-    const QStringList ids = QStringList() << QStringLiteral("lv");
-    for (int qi = 0; qi < ids.size(); ++qi)
+    const QString qid = QStringLiteral("lv");
+
+    // 诊断信息只在内容变化时打一次，避免每 3 秒刷屏
+    QString diag;
+    do
     {
-        const QString qid = ids.at(qi);
-        if (!m_auto.value(qid, false))
-            continue;
-        if (m_rules.value(qid).isEmpty())
-            continue;
+        if (!m_auto.value(qid, true))
+        {
+            diag = QStringLiteral("阶段规则：练级队列的「自动换脚本」没勾上");
+            break;
+        }
+        const QVector<Rule> rules = m_rules.value(qid);
+        if (rules.isEmpty())
+        {
+            diag = QStringLiteral("阶段规则：一档都没有，先点「添加一档」并选脚本");
+            break;
+        }
+        bool anyScript = false;
+        for (int i = 0; i < rules.size(); ++i)
+        {
+            if (!rules.at(i).script.isEmpty())
+            {
+                anyScript = true;
+                break;
+            }
+        }
+        if (!anyScript)
+        {
+            diag = QStringLiteral("阶段规则：%1 档都还没选脚本").arg(rules.size());
+            break;
+        }
 
         bool ok = false;
         QString why;
         const int lv = queueMinLevel(qid, &ok, &why);
         if (!ok)
-            continue;
+        {
+            diag = QStringLiteral("阶段规则：%1").arg(why);
+            break;
+        }
 
         const QString tgt = targetScript(qid, lv);
         if (tgt.isEmpty())
-            continue;
+        {
+            int maxCap = 0;
+            for (int i = 0; i < rules.size(); ++i)
+                maxCap = qMax(maxCap, rules.at(i).maxLevel);
+            diag = QStringLiteral("阶段规则：最低 Lv%1 没命中任何一档（现有最高档 ≤%2）")
+                       .arg(lv).arg(maxCap);
+            break;
+        }
 
         const QString tgtName = QFileInfo(tgt).fileName();
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        if (m_autoScript.value(qid) == tgtName && now - m_autoAt.value(qid) < 60000)
-            continue;
 
+        // 已经是这个脚本就什么都不做
         QVector<int> ports;
-        bool busy = false;
+        QStringList portNames;
+        int already = 0, skippedOff = 0, skippedBattle = 0;
+        QueueView *v = m_queues.value(qid);
+        int restartMode = 1;
+        if (v && v->chkRestart)
+        {
+            const Qt::CheckState st = v->chkRestart->checkState();
+            restartMode = (st == Qt::Checked) ? 2 : (st == Qt::PartiallyChecked ? 1 : 0);
+        }
+
         const QStringList names = m_qnames.value(qid);
         for (int i = 0; i < names.size(); ++i)
         {
             Instance in;
             if (!instanceByName(names.at(i), &in))
-                continue;
-            if (in.legacy || !in.ingame)
-                continue;
-            if (in.inbattle)
             {
-                busy = true;
+                ++skippedOff;
+                continue;
+            }
+            if (in.legacy || !in.ingame)
+            {
+                ++skippedOff;
                 continue;
             }
             if (in.script.name == tgtName)
+            {
+                ++already;
                 continue;
+            }
+            if (in.inbattle && restartMode < 2)
+            {
+                ++skippedBattle;      // 只有「含战斗」才在战斗中直接换
+                continue;
+            }
             ports.append(in.guiport);
+            portNames.append(names.at(i));
         }
 
-        if (busy)
-        {
-            logMsg(QStringLiteral("自动换脚本：%1 队列有人战斗，本轮跳过").arg(qid));
-            continue;
-        }
         if (ports.isEmpty())
         {
-            m_autoScript.insert(qid, tgtName);
-            m_autoAt.insert(qid, now);
-            continue;
+            if (skippedBattle > 0 && already == 0)
+                diag = QStringLiteral("阶段规则：%1 个角色正在战斗，等打完再换 %2")
+                           .arg(skippedBattle).arg(tgtName);
+            else if (already == 0 && skippedOff > 0)
+                diag = QStringLiteral("阶段规则：队列里 %1 个角色没读到状态（未上线/未进游戏）")
+                           .arg(skippedOff);
+            break;
         }
 
-        QJsonObject p;
-        p.insert(QStringLiteral("path"), tgt);
-        p.insert(QStringLiteral("delay"), 1500);
-        m_autoInFlight = true;
-        m_hub->enqueueActions(ports, QStringLiteral("load"), p);
+        // 同一个目标脚本 60 秒内只下发一轮，防止来回刷
+        if (m_autoScript.value(qid) == tgtName && now - m_autoAt.value(qid) < 60000)
+            break;
+
         m_autoScript.insert(qid, tgtName);
         m_autoAt.insert(qid, now);
 
-        logMsg(QStringLiteral("自动换脚本：%1 队列最低 Lv%2 → %3（%4 个实例）")
-                   .arg(qid == QStringLiteral("lv") ? QStringLiteral("练级") : qid)
-                   .arg(lv)
-                   .arg(tgtName)
-                   .arg(ports.size()));
+        // 换脚本一定让它跑起来：三态=关时先装载再启动；有重启设置时走「载入并重启」
+        const bool alsoRestart = restartMode > 0;
+        runScriptOps(ports, alsoRestart ? QStringLiteral("restart")
+                                       : QStringLiteral("load"),
+                     tgt, 1500, false);
+        if (!alsoRestart)
+        {
+            QJsonObject p2;
+            p2.insert(QStringLiteral("path"), tgt);
+            p2.insert(QStringLiteral("delay"), 1500);
+            m_hub->enqueueActions(ports, QStringLiteral("start"), p2);
+        }
+
+        logMsg(QStringLiteral("自动换脚本：练级队列最低 Lv%1 → %2（%3 个实例：%4%5）")
+                   .arg(lv).arg(tgtName).arg(ports.size())
+                   .arg(portNames.join(QStringLiteral("、")))
+                   .arg(alsoRestart ? QStringLiteral("，载入并重启")
+                                    : QStringLiteral("，载入后启动")));
+        m_autoFailCount = 0;
+    } while (false);
+
+    if (!diag.isEmpty() && diag != m_autoLastDiag)
+    {
+        m_autoLastDiag = diag;
+        logMsg(diag);
+    }
+    else if (diag.isEmpty())
+    {
+        m_autoLastDiag.clear();
     }
 
     m_inAuto = false;
@@ -1578,6 +1726,7 @@ void ManagerWindow::rebuildRules(const QString &qid)
                         m_rules[qid][i].maxLevel = val;
                         updateBadges();
                         saveState();
+                        runAuto();
                     }
                 });
 
@@ -1588,6 +1737,7 @@ void ManagerWindow::rebuildRules(const QString &qid)
                         m_rules[qid][i].script = cb->currentData().toString();
                         updateBadges();
                         saveState();
+                        runAuto();
                     }
                 });
 
@@ -1597,6 +1747,7 @@ void ManagerWindow::rebuildRules(const QString &qid)
             rebuildRules(qid);
             updateBadges();
             saveState();
+            runAuto();
         });
     }
 }
@@ -1741,6 +1892,9 @@ void ManagerWindow::logMsg(const QString &text)
 // ==================================================================
 void ManagerWindow::saveState()
 {
+    if (m_loadingState)
+        return;      // 读盘过程中的程序化改动不要反写文件
+
     QJsonObject root;
 
     QStringList ids;
@@ -1805,6 +1959,8 @@ void ManagerWindow::saveState()
     root.insert(QStringLiteral("qopts"), qo);
 
     root.insert(QStringLiteral("scriptRoot"), m_scriptRoot);
+    root.insert(QStringLiteral("refreshMs"),
+                m_intervalSel ? m_intervalSel->currentData().toInt() : 1000);
 
     QFile f(statePath());
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
@@ -1815,6 +1971,8 @@ void ManagerWindow::saveState()
 
 void ManagerWindow::loadState()
 {
+    m_optMute = true;        // 读盘时程序化改控件，不要顺手把 CGA 的设置改掉
+    m_loadingState = true;
     m_auto.insert(QStringLiteral("lv"), true);
     m_collapsed.insert(QStringLiteral("lv"), false);
     m_collapsed.insert(QStringLiteral("chore"), false);
@@ -1825,6 +1983,8 @@ void ManagerWindow::loadState()
     {
         if (m_scriptRoot.isEmpty())
             m_scriptRoot = QCoreApplication::applicationDirPath();
+        m_optMute = false;
+        m_loadingState = false;
         return;
     }
 
@@ -1869,6 +2029,16 @@ void ManagerWindow::loadState()
     for (int i = 0; i < ckeys.size(); ++i)
         m_collapsed.insert(ckeys.at(i), co.value(ckeys.at(i)).toBool(false));
 
+    if (m_intervalSel)
+    {
+        const int ms = root.value(QStringLiteral("refreshMs")).toInt(1000);
+        int idx = m_intervalSel->findData(ms > 0 ? ms : 1000);
+        if (idx < 0)
+            idx = 2;
+        m_intervalSel->setCurrentIndex(idx);
+        m_fastTimer.setInterval(m_intervalSel->currentData().toInt());
+    }
+
     m_scriptRoot = root.value(QStringLiteral("scriptRoot")).toString();
     if (m_scriptRoot.isEmpty())
         m_scriptRoot = QCoreApplication::applicationDirPath();
@@ -1902,4 +2072,7 @@ void ManagerWindow::loadState()
             v->idleSpin->setEnabled(v->chkIdle->isChecked());
         }
     }
+
+    m_optMute = false;
+    m_loadingState = false;
 }
