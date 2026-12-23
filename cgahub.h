@@ -60,7 +60,8 @@ private:
                              const QJsonObject &body);
     void probe(int port, bool fallback);
     void nextTcpProbe();       // 全量扫描第一阶段：只用 QTcpSocket 探端口，不开 HTTP 线程
-    void startHttpStage();     // 第二阶段：只对已开的端口发 HTTP
+    void startHttpStage();
+    void noteFail(int port);   // 读失败：标记离线，连续多次才移除     // 第二阶段：只对已开的端口发 HTTP
     void onReadyRead();
     void finishOne();
 

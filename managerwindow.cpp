@@ -1140,7 +1140,10 @@ void ManagerWindow::pushQueueScriptOptions()
     }
 
     if (sent > 0)
+    {
         logMsg(QStringLiteral("已把队列里的启动选项写回 %1 个 CGA").arg(sent));
+        m_hub->refreshKnown();   // 马上回读一次，队列行跟着变
+    }
 }
 
 void ManagerWindow::runScriptOps(const QVector<int> &ports, const QString &act,

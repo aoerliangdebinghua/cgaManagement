@@ -11,8 +11,8 @@
 
 static const int kPortMin = 14396;
 static const int kPortMax = 15395;
-static const int kParallel = 64;
-static const int kSockParallel = 220;
+static const int kParallel = 32;
+static const int kSockParallel = 96;
 
 CgaHub::CgaHub(QObject *parent)
     : QObject(parent)
@@ -53,7 +53,8 @@ QNetworkReply *CgaHub::startGet(int port, const QString &path, const QString &ki
     QTimer *tm = new QTimer(reply);
     tm->setSingleShot(true);
     connect(tm, &QTimer::timeout, reply, &QNetworkReply::abort);
-    tm->start(kind == QStringLiteral("proc") ? 1200 : 2000);
+    // CGA 的 GetStatus 要读游戏内存，多开或机器卡时 2 秒不够，会被当成「读不到」
+    tm->start(kind == QStringLiteral("proc") ? 2500 : 5000);
     return reply;
 }
 
@@ -96,7 +97,12 @@ void CgaHub::fullScan()
 
     m_scanPorts.clear();
     for (int p = kPortMin; p <= kPortMax; ++p)
-        m_scanPorts.enqueue(p);
+    {
+        // 已经认识的端口交给日常刷新，全量扫描只找「还没发现」的，
+        // 免得每 60 秒拿一次 TCP 去连接正在跑的 CGA
+        if (!m_inst.contains(p))
+            m_scanPorts.enqueue(p);
+    }
 
     m_openPorts.clear();
     m_emitted = false;
@@ -104,8 +110,8 @@ void CgaHub::fullScan()
     m_inTcp = true;
     m_tcpTotal = m_scanPorts.size();
     m_tcpDone = 0;
-    emit logLine(QStringLiteral("开始全量扫描 %1 ~ %2（先探端口，再读状态）")
-                     .arg(kPortMin).arg(kPortMax));
+    emit logLine(QStringLiteral("开始全量扫描 %1 ~ %2（跳过已知 %3 个，先探端口，再读状态）")
+                     .arg(kPortMin).arg(kPortMax).arg(m_inst.size()));
     nextTcpProbe();
 }
 
@@ -128,7 +134,7 @@ void CgaHub::nextTcpProbe()
             {
                 s->setProperty("done", true);
                 m_openPorts.append(s->property("port").toInt());
-                s->abort();
+                s->disconnectFromHost();   // 优雅断开，不发 RST
                 s->deleteLater();
                 --m_sockPending;
                 nextTcpProbe();
@@ -145,7 +151,7 @@ void CgaHub::nextTcpProbe()
         });
 
         // 400ms 连不上就当没开（本机端口，正常要么立刻连上要么立刻被拒）
-        QTimer::singleShot(400, s, [s]() {
+        QTimer::singleShot(600, s, [s]() {
             if (!s->property("done").toBool() && s->state() != QAbstractSocket::ConnectedState)
                 s->abort();
         });
@@ -305,13 +311,7 @@ void CgaHub::onReplyFinished(QNetworkReply *reply)
         }
         else
         {
-            const int n = m_failCount.value(port) + 1;
-            m_failCount.insert(port, n);
-            if (n >= 3)
-            {
-                m_inst.remove(port);
-                m_failCount.remove(port);
-            }
+            noteFail(port);
         }
         finishOne();
         return;
@@ -346,13 +346,33 @@ void CgaHub::onReplyFinished(QNetworkReply *reply)
     }
 
     const int n = m_failCount.value(port) + 1;
+    if (n == 1 || n == 4 || n == 8)
+        emit logLine(QStringLiteral("%1 读不到状态（第 %2 次）：%3")
+                         .arg(port).arg(n).arg(reply->errorString()));
+    noteFail(port);
+    finishOne();
+}
+
+// 一次读不到不要紧：保留实例、标记离线，连着失败很多次才从列表里删掉。
+// （以前 3 次就删，刷新一快就把整张表清空了）
+void CgaHub::noteFail(int port)
+{
+    const int n = m_failCount.value(port) + 1;
     m_failCount.insert(port, n);
-    if (n >= 3)
+
+    QHash<int, Instance>::iterator it = m_inst.find(port);
+    if (it != m_inst.end())
+    {
+        it.value().online = false;
+        it.value().phase = QStringLiteral("读取失败 %1 次").arg(n);
+        it.value().ingame = false;
+    }
+
+    if (n >= 12)
     {
         m_inst.remove(port);
         m_failCount.remove(port);
     }
-    finishOne();
 }
 
 void CgaHub::enqueueActions(const QVector<int> &ports, const QString &action,
