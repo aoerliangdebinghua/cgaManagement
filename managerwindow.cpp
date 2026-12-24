@@ -1,6 +1,7 @@
 ﻿#include "managerwindow.h"
 #include "cgahub.h"
 #include "widgets.h"
+#include "webserver.h"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -21,6 +22,8 @@
 #include <QMessageBox>
 #include <QFileDialog>
 #include <QInputDialog>
+#include <QProcess>
+#include <QFileInfo>
 #include <QSplitter>
 #include <QScrollArea>
 #include <QFrame>
@@ -37,6 +40,12 @@
 #include <QJsonArray>
 #include <QColor>
 #include <QFont>
+#include <QNetworkInterface>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QLineEdit>
+#include <QHostAddress>
 #include <algorithm>
 
 static const int kColStatus = 0;
@@ -91,6 +100,9 @@ ManagerWindow::ManagerWindow(QWidget *parent)
     connect(m_hub, &CgaHub::actionDone, this, &ManagerWindow::onActionDone);
     connect(m_hub, &CgaHub::logLine, this, &ManagerWindow::onLogLine);
 
+    m_web = new WebServer(this, this);
+    connect(m_web, &WebServer::logLine, this, &ManagerWindow::onLogLine);
+
     m_optTimer = new QTimer(this);
     m_optTimer->setSingleShot(true);
     m_optTimer->setInterval(250);
@@ -121,6 +133,8 @@ ManagerWindow::ManagerWindow(QWidget *parent)
         QTimer::singleShot(120, this, [this, known]() { m_hub->refreshPorts(known); });
     }
     QTimer::singleShot(1500, this, [this]() { m_hub->fullScan(); });
+
+    applyWebServer();
 
     logMsg(QStringLiteral("管理器已启动。若列表空白，点「全量扫描」，并确认各 CGA 已运行。"));
 }
@@ -222,8 +236,16 @@ void ManagerWindow::buildTopBar(QVBoxLayout *root)
         "刷新界面里已发现实例的间隔（只对已知端口读状态，不重新扫端口）。\n"
         "0.2~0.5 秒接近实时；实例多（20 个以上）或机器慢时用 1~2 秒更稳。"));
 
+    QPushButton *launchBtn = new QPushButton(QStringLiteral("启动 CGA…"), bar);
+    launchBtn->setToolTip(QStringLiteral("选 CGAssistant.exe 直接拉起，拉起后只在这一段端口里找它，不扫 1000 个"));
+    QPushButton *addPortBtn = new QPushButton(QStringLiteral("添加端口…"), bar);
+    addPortBtn->setToolTip(QStringLiteral("手动填一个端口直接读状态（例如已知某个 CGA 是 14397）"));
+
     QPushButton *diagBtn = new QPushButton(QStringLiteral("自检端口…"), bar);
     diagBtn->setToolTip(QStringLiteral("输入一个端口，检查 TCP 能不能连、HTTP 返回什么，用来定位「读不出数据」"));
+
+    QPushButton *webBtn = new QPushButton(QStringLiteral("网页控制…"), bar);
+    webBtn->setToolTip(QStringLiteral("开一个内置网页，手机上也能操作这些实例（只监听本机或局域网，要口令）"));
 
     QPushButton *dirBtn = new QPushButton(QStringLiteral("脚本目录…"), bar);
 
@@ -234,7 +256,10 @@ void ManagerWindow::buildTopBar(QVBoxLayout *root)
     h->addWidget(reloadBtn);
     h->addWidget(m_autoRefresh);
     h->addWidget(m_intervalSel);
+    h->addWidget(launchBtn);
+    h->addWidget(addPortBtn);
     h->addWidget(diagBtn);
+    h->addWidget(webBtn);
     h->addWidget(dirBtn);
     h->addStretch(1);
     h->addWidget(m_status);
@@ -259,6 +284,9 @@ void ManagerWindow::buildTopBar(QVBoxLayout *root)
         m_fastTimer.setInterval(ms > 0 ? ms : 1000);
         saveState();
     });
+    connect(webBtn, &QPushButton::clicked, this, &ManagerWindow::webSettings);
+    connect(launchBtn, &QPushButton::clicked, this, &ManagerWindow::launchCga);
+    connect(addPortBtn, &QPushButton::clicked, this, &ManagerWindow::addPortManual);
     connect(diagBtn, &QPushButton::clicked, this, [this]() {
         bool ok = false;
         const int port = QInputDialog::getInt(this, QStringLiteral("自检端口"),
@@ -1841,6 +1869,63 @@ void ManagerWindow::onAutoRefreshTick()
         m_hub->refreshKnown();
 }
 
+// 拉起一个 CGAssistant：CGA 会抢占 14396 起第一个空闲端口，
+// 所以只要在「已知最大端口 +1」往后几十个里找就够了，几秒内出结果
+void ManagerWindow::launchCga()
+{
+    const QString exe = QFileDialog::getOpenFileName(
+        this, QStringLiteral("选择 CGAssistant.exe"), m_cgaExe,
+        QStringLiteral("CGAssistant (CGAssistant.exe);;可执行文件 (*.exe);;所有文件 (*)"));
+    if (exe.isEmpty())
+        return;
+
+    m_cgaExe = exe;
+    saveState();
+
+    int start = 14396;
+    const QList<int> ks = m_hub->instances().keys();
+    for (int i = 0; i < ks.size(); ++i)
+    {
+        if (ks.at(i) >= start)
+            start = ks.at(i) + 1;
+    }
+
+    const QString dir = QFileInfo(exe).absolutePath();
+    if (!QProcess::startDetached(exe, QStringList(), dir))
+    {
+        logMsg(QStringLiteral("启动失败：%1").arg(exe));
+        return;
+    }
+
+    logMsg(QStringLiteral("已拉起 %1（工作目录 %2）").arg(QFileInfo(exe).fileName(), dir));
+    logMsg(QStringLiteral("等它加载完，只在 %1~%2 里找端口").arg(start).arg(start + 39));
+
+    // CGA 加载要几秒，探两次（早一次、晚一次），抓到就记下来
+    const int before = m_hub->instances().size();
+    QTimer::singleShot(2500, this, [this, start]() { m_hub->scanRange(start, start + 39); });
+    QTimer::singleShot(7000, this, [this, start]() { m_hub->scanRange(start, start + 39); });
+    QTimer::singleShot(12000, this, [this, before]() {
+        saveState();
+        if (m_hub->instances().size() <= before)
+            logMsg(QStringLiteral("12 秒了还没找到这个 CGA 的端口：点「自检端口…」填 14396 看看，"
+                                  "或确认 CGAssistant 已经正常启动（有些版本要等它选完账号才监听）"));
+    });
+}
+
+// 手动指定端口
+void ManagerWindow::addPortManual()
+{
+    bool ok = false;
+    const int port = QInputDialog::getInt(this, QStringLiteral("添加端口"),
+                                          QStringLiteral("CGA 的 GUI 端口（14396~15395）："),
+                                          14396, 1024, 65535, 1, &ok);
+    if (!ok)
+        return;
+
+    m_hub->refreshPorts(QList<int>() << port);
+    QTimer::singleShot(1500, this, [this]() { saveState(); });
+}
+
 void ManagerWindow::onSlowScan()
 {
     m_hub->fullScan();
@@ -1987,6 +2072,13 @@ void ManagerWindow::saveState()
     }
     root.insert(QStringLiteral("ports"), ports);
 
+    root.insert(QStringLiteral("cgaExe"), m_cgaExe);
+
+    root.insert(QStringLiteral("webEnabled"), m_webEnabled);
+    root.insert(QStringLiteral("webBind"), m_webBind.isEmpty() ? QStringLiteral("127.0.0.1") : m_webBind);
+    root.insert(QStringLiteral("webPort"), static_cast<int>(m_webPort));
+    root.insert(QStringLiteral("webSalt"), m_webSalt);
+    root.insert(QStringLiteral("webHash"), m_webHash);
     root.insert(QStringLiteral("refreshMs"),
                 m_intervalSel ? m_intervalSel->currentData().toInt() : 1000);
 
@@ -2057,6 +2149,17 @@ void ManagerWindow::loadState()
     for (int i = 0; i < ckeys.size(); ++i)
         m_collapsed.insert(ckeys.at(i), co.value(ckeys.at(i)).toBool(false));
 
+    m_cgaExe = root.value(QStringLiteral("cgaExe")).toString();
+
+    m_webEnabled = root.value(QStringLiteral("webEnabled")).toBool(false);
+    m_webBind = root.value(QStringLiteral("webBind")).toString();
+    if (m_webBind.isEmpty())
+        m_webBind = QStringLiteral("127.0.0.1");
+    const int wp = root.value(QStringLiteral("webPort")).toInt(14900);
+    m_webPort = static_cast<quint16>(wp > 1024 && wp < 65536 ? wp : 14900);
+    m_webSalt = root.value(QStringLiteral("webSalt")).toString();
+    m_webHash = root.value(QStringLiteral("webHash")).toString();
+
     m_savedPorts.clear();
     {
         const QJsonArray arr = root.value(QStringLiteral("ports")).toArray();
@@ -2110,4 +2213,727 @@ void ManagerWindow::loadState()
 
     m_optMute = false;
     m_loadingState = false;
+}
+
+// ==================================================================
+// 网页控制入口（内置 HTTP 服务，接口细节见 webserver.h）
+//   手机/浏览器只看 JSON，页面在 webserver.cpp 里内嵌
+// ==================================================================
+static QString webInstName(const Instance &in)
+{
+    return in.player.name.isEmpty() ? QStringLiteral("端口%1").arg(in.guiport)
+                                    : in.player.name;
+}
+
+QJsonObject ManagerWindow::webState()
+{
+    QJsonObject o;
+
+    QJsonArray arr;
+    const QHash<int, Instance> &all = m_hub->instances();
+    QList<int> keys = all.keys();
+    std::sort(keys.begin(), keys.end());
+    for (int i = 0; i < keys.size(); ++i)
+    {
+        const Instance in = all.value(keys.at(i));
+        QJsonObject x;
+        x.insert(QStringLiteral("port"), in.guiport);
+        x.insert(QStringLiteral("name"), in.player.name);
+        x.insert(QStringLiteral("acc"), in.account.user);
+        x.insert(QStringLiteral("gid"), in.account.gid);
+        x.insert(QStringLiteral("lv"), in.player.level);
+        x.insert(QStringLiteral("pet"), in.pet.name);
+        x.insert(QStringLiteral("petlv"), in.pet.level);
+        x.insert(QStringLiteral("line"), in.player.line);
+        x.insert(QStringLiteral("script"), in.script.name);
+        x.insert(QStringLiteral("scriptpath"), in.script.path);
+        x.insert(QStringLiteral("running"), in.script.running);
+        x.insert(QStringLiteral("ar"), in.script.autorestart);
+        x.insert(QStringLiteral("fz"), in.script.freezestop);
+        x.insert(QStringLiteral("fd"), in.script.freezeduration);
+        x.insert(QStringLiteral("inbattle"), in.inbattle);
+        x.insert(QStringLiteral("ingame"), in.ingame);
+        x.insert(QStringLiteral("online"), in.online);
+        x.insert(QStringLiteral("legacy"), in.legacy);
+        x.insert(QStringLiteral("phase"), in.phase);
+        x.insert(QStringLiteral("team"), in.teamCount);
+        x.insert(QStringLiteral("leader"), in.isLeader);
+        x.insert(QStringLiteral("map"), in.mapname);
+        x.insert(QStringLiteral("x"), in.mapx);
+        x.insert(QStringLiteral("y"), in.mapy);
+        arr.append(x);
+    }
+    o.insert(QStringLiteral("instances"), arr);
+
+    const QStringList ids = QStringList() << QStringLiteral("lv") << QStringLiteral("chore");
+    QJsonObject qs;
+    for (int i = 0; i < ids.size(); ++i)
+    {
+        const QStringList names = m_qnames.value(ids.at(i));
+        QJsonArray a;
+        for (int k = 0; k < names.size(); ++k)
+            a.append(names.at(k));
+        qs.insert(ids.at(i), a);
+    }
+    o.insert(QStringLiteral("queues"), qs);
+
+    // 每个队列「批量操作条 + 三个勾选」的当前值，手机页照这个画，和 exe 上一致
+    QJsonObject qo;
+    for (int i = 0; i < ids.size(); ++i)
+    {
+        QueueView *v = m_queues.value(ids.at(i));
+        if (!v)
+            continue;
+        QJsonObject qv;
+        int mode = 0;
+        if (v->chkRestart)
+        {
+            const Qt::CheckState st = v->chkRestart->checkState();
+            mode = (st == Qt::Checked) ? 2 : (st == Qt::PartiallyChecked ? 1 : 0);
+        }
+        qv.insert(QStringLiteral("restart"), mode);
+        qv.insert(QStringLiteral("idle"), v->chkIdle ? v->chkIdle->isChecked() : false);
+        qv.insert(QStringLiteral("idleSec"), v->idleSpin ? v->idleSpin->value() : 5);
+        qv.insert(QStringLiteral("act"), v->actSel ? v->actSel->currentData().toString()
+                                                   : QStringLiteral("load"));
+        qv.insert(QStringLiteral("script"), v->scriptSel ? v->scriptSel->currentData().toString()
+                                                         : QString());
+        qv.insert(QStringLiteral("line"), v->lineSpin ? v->lineSpin->value() : 1);
+        qv.insert(QStringLiteral("delay"), v->delaySel ? v->delaySel->currentData().toInt() : 1500);
+        qv.insert(QStringLiteral("auto"), v->autoChk ? v->autoChk->isChecked() : false);
+        qo.insert(ids.at(i), qv);
+    }
+    o.insert(QStringLiteral("qopts"), qo);
+
+    QJsonArray sa;
+    for (int i = 0; i < m_scripts.size(); ++i)
+    {
+        QJsonObject so;
+        so.insert(QStringLiteral("name"), QFileInfo(m_scripts.at(i)).fileName());
+        so.insert(QStringLiteral("path"), m_scripts.at(i));
+        sa.append(so);
+    }
+    o.insert(QStringLiteral("scripts"), sa);
+
+    QJsonObject rs;
+    const QVector<Rule> rules = m_rules.value(QStringLiteral("lv"));
+    QJsonArray ra;
+    for (int i = 0; i < rules.size(); ++i)
+    {
+        QJsonObject r;
+        r.insert(QStringLiteral("max"), rules.at(i).maxLevel);
+        r.insert(QStringLiteral("script"), rules.at(i).script);
+        ra.append(r);
+    }
+    rs.insert(QStringLiteral("lv"), ra);
+    o.insert(QStringLiteral("rules"), rs);
+
+    QJsonObject au;
+    au.insert(QStringLiteral("lv"), m_auto.value(QStringLiteral("lv"), true));
+    au.insert(QStringLiteral("chore"), m_auto.value(QStringLiteral("chore"), false));
+    o.insert(QStringLiteral("auto"), au);
+
+    {
+        bool okLv = false;
+        QString whyLv;
+        const int minLv = queueMinLevel(QStringLiteral("lv"), &okLv, &whyLv);
+        o.insert(QStringLiteral("lvminOk"), okLv);
+        o.insert(QStringLiteral("lvmin"), minLv);
+        o.insert(QStringLiteral("lvwhy"), whyLv);
+        o.insert(QStringLiteral("lvtarget"),
+                 okLv ? targetScript(QStringLiteral("lv"), minLv) : QString());
+    }
+
+    o.insert(QStringLiteral("refreshMs"),
+             m_intervalSel ? m_intervalSel->currentData().toInt() : 1000);
+    o.insert(QStringLiteral("webEnabled"), m_webEnabled);
+    o.insert(QStringLiteral("webPort"), static_cast<int>(m_webPort));
+    o.insert(QStringLiteral("time"), QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")));
+    return o;
+}
+
+QJsonArray ManagerWindow::webScripts() const
+{
+    QJsonArray a;
+    for (int i = 0; i < m_scripts.size(); ++i)
+    {
+        QJsonObject o;
+        o.insert(QStringLiteral("name"), QFileInfo(m_scripts.at(i)).fileName());
+        o.insert(QStringLiteral("path"), m_scripts.at(i));
+        a.append(o);
+    }
+    return a;
+}
+
+QJsonObject ManagerWindow::webCommand(const QJsonObject &req)
+{
+    QJsonObject r;
+    const QString act = req.value(QStringLiteral("action")).toString();
+
+    if (act == QStringLiteral("scan"))
+    {
+        m_hub->fullScan();
+        logMsg(QStringLiteral("网页：开始全量扫描"));
+        r.insert(QStringLiteral("ok"), true);
+        return r;
+    }
+    if (act == QStringLiteral("refresh"))
+    {
+        m_hub->refreshKnown();
+        r.insert(QStringLiteral("ok"), true);
+        return r;
+    }
+
+    QVector<int> ports;
+    const QJsonArray pa = req.value(QStringLiteral("ports")).toArray();
+    for (int i = 0; i < pa.size(); ++i)
+    {
+        const int p = pa.at(i).toInt();
+        if (p > 0 && !ports.contains(p))
+            ports.append(p);
+    }
+    if (ports.isEmpty())
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("没有指定端口"));
+        return r;
+    }
+
+    const bool force = req.value(QStringLiteral("force")).toBool(false);
+
+    // 先筛一遍：旧版没接口；战斗中不切脚本/不登出（免得卡住）
+    QVector<int> go;
+    QStringList skip;
+    for (int i = 0; i < ports.size(); ++i)
+    {
+        const Instance in = m_hub->instanceByPort(ports.at(i));
+        if (in.guiport != ports.at(i))
+        {
+            skip << QStringLiteral("%1 不在列表").arg(ports.at(i));
+            continue;
+        }
+        if (in.legacy && act != QStringLiteral("options"))
+        {
+            skip << QStringLiteral("%1 是旧版 CGA").arg(webInstName(in));
+            continue;
+        }
+        const bool risky = (act == QStringLiteral("restart") || act == QStringLiteral("stop")
+                            || act == QStringLiteral("start") || act == QStringLiteral("load")
+                            || act == QStringLiteral("line") || act == QStringLiteral("logout"));
+        if (risky && in.inbattle && !force)
+        {
+            skip << QStringLiteral("%1 战斗中").arg(webInstName(in));
+            continue;
+        }
+        go.append(ports.at(i));
+    }
+    if (go.isEmpty())
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("都跳过了：") + skip.join(QStringLiteral("；")));
+        return r;
+    }
+
+    if (act == QStringLiteral("restart") || act == QStringLiteral("stop")
+        || act == QStringLiteral("start") || act == QStringLiteral("load"))
+    {
+        const QString path = req.value(QStringLiteral("path")).toString();
+        int delay = req.value(QStringLiteral("delay")).toInt(1500);
+        if (delay < 0 || delay > 60000)
+            delay = 1500;
+        const bool alsoRestart = req.value(QStringLiteral("restart")).toBool(false);
+
+        QString name = act;
+        if (act == QStringLiteral("restart")) name = QStringLiteral("重新载入并重启");
+        else if (act == QStringLiteral("stop")) name = QStringLiteral("停止脚本");
+        else if (act == QStringLiteral("start")) name = QStringLiteral("启动脚本");
+        else name = QStringLiteral("装载脚本") + QLatin1Char(' ') + QFileInfo(path).fileName();
+
+        runScriptOps(go, act, path, delay, alsoRestart);
+        logMsg(QStringLiteral("网页：%1 → %2").arg(name).arg(go.size()));
+    }
+    else if (act == QStringLiteral("line"))
+    {
+        const int line = req.value(QStringLiteral("line")).toInt();
+        if (line < 1 || line > 30)
+        {
+            r.insert(QStringLiteral("ok"), false);
+            r.insert(QStringLiteral("msg"), QStringLiteral("线路要在 1~30"));
+            return r;
+        }
+        QJsonObject p;
+        p.insert(QStringLiteral("line"), line);
+        p.insert(QStringLiteral("logout"), true);
+        m_hub->enqueueSetAccount(go, p);
+        logMsg(QStringLiteral("网页：改到 %1 线并重新登录（%2 个）").arg(line).arg(go.size()));
+    }
+    else if (act == QStringLiteral("logout"))
+    {
+        QJsonObject p;
+        p.insert(QStringLiteral("logout"), true);
+        m_hub->enqueueSetAccount(go, p);
+        logMsg(QStringLiteral("网页：登出 %1 个").arg(go.size()));
+    }
+    else if (act == QStringLiteral("options"))
+    {
+        // 三个开关都是可选的，没传的保持 CGA 里当前值
+        for (int i = 0; i < go.size(); ++i)
+        {
+            const Instance in = m_hub->instanceByPort(go.at(i));
+            int ar = req.contains(QStringLiteral("autorestart"))
+                         ? req.value(QStringLiteral("autorestart")).toInt()
+                         : in.script.autorestart;
+            bool fz = req.contains(QStringLiteral("freezestop"))
+                          ? req.value(QStringLiteral("freezestop")).toBool()
+                          : in.script.freezestop;
+            int fd = req.contains(QStringLiteral("freezeduration"))
+                         ? req.value(QStringLiteral("freezeduration")).toInt()
+                         : in.script.freezeduration;
+            if (ar < 0 || ar > 2)
+                ar = in.script.autorestart;
+            if (fd < 0)
+                fd = in.script.freezeduration;
+            m_hub->enqueueScriptOptions(QVector<int>() << go.at(i), ar, fz, fd);
+        }
+        logMsg(QStringLiteral("网页：写回脚本页开关（%1 个）").arg(go.size()));
+        m_hub->refreshKnown();
+    }
+    else
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("不认识的动作：") + act);
+        return r;
+    }
+
+    r.insert(QStringLiteral("ok"), true);
+    if (!skip.isEmpty())
+        r.insert(QStringLiteral("msg"), QStringLiteral("跳过：") + skip.join(QStringLiteral("；")));
+    r.insert(QStringLiteral("count"), go.size());
+    return r;
+}
+
+QJsonObject ManagerWindow::webQueue(const QJsonObject &req)
+{
+    QJsonObject r;
+    const QString op = req.value(QStringLiteral("op")).toString();
+    const QString qid = req.value(QStringLiteral("queue")).toString();
+
+    if (qid != QStringLiteral("lv") && qid != QStringLiteral("chore"))
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("队列只能是 lv 或 chore"));
+        return r;
+    }
+
+    QStringList names;
+    const QJsonArray na = req.value(QStringLiteral("names")).toArray();
+    for (int i = 0; i < na.size(); ++i)
+    {
+        const QString n = na.at(i).toString();
+        if (!n.isEmpty() && !names.contains(n))
+            names.append(n);
+    }
+    const QJsonArray pa = req.value(QStringLiteral("ports")).toArray();
+    for (int i = 0; i < pa.size(); ++i)
+    {
+        const Instance in = m_hub->instanceByPort(pa.at(i).toInt());
+        if (in.guiport == pa.at(i).toInt() && !in.player.name.isEmpty()
+            && !names.contains(in.player.name))
+            names.append(in.player.name);
+    }
+
+    if (names.isEmpty())
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("没给角色名（还没读到名字的实例加不进队列）"));
+        return r;
+    }
+
+    if (op == QStringLiteral("add"))
+    {
+        for (int i = 0; i < names.size(); ++i)
+            addNameToQueue(qid, names.at(i));
+        logMsg(QStringLiteral("网页：%1 → %2 队列").arg(names.join(QStringLiteral("、"))).arg(qid));
+    }
+    else if (op == QStringLiteral("remove"))
+    {
+        QStringList &mine = m_qnames[qid];
+        for (int i = 0; i < names.size(); ++i)
+            mine.removeAll(names.at(i));
+        logMsg(QStringLiteral("网页：从 %1 队列移出 %2").arg(qid).arg(names.join(QStringLiteral("、"))));
+    }
+    else
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("op 只能是 add / remove"));
+        return r;
+    }
+
+    m_qtexts.clear();
+    refreshQueues();
+    updateBadges();
+    saveState();
+    runAuto();
+
+    r.insert(QStringLiteral("ok"), true);
+    return r;
+}
+
+QJsonObject ManagerWindow::webRules(const QJsonObject &req)
+{
+    QJsonObject r;
+    const QString qid = req.value(QStringLiteral("queue")).toString(QStringLiteral("lv"));
+    if (qid != QStringLiteral("lv"))
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("只有练级队列有阶段规则"));
+        return r;
+    }
+
+    const QJsonArray arr = req.value(QStringLiteral("rules")).toArray();
+    if (!req.contains(QStringLiteral("rules")))
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("没给 rules"));
+        return r;
+    }
+
+    QVector<Rule> rules;
+    for (int i = 0; i < arr.size(); ++i)
+    {
+        const QJsonObject o = arr.at(i).toObject();
+        Rule ru;
+        ru.maxLevel = o.value(QStringLiteral("max")).toInt();
+        ru.script = o.value(QStringLiteral("script")).toString();
+        if (ru.maxLevel > 0)
+            rules.append(ru);
+    }
+    std::sort(rules.begin(), rules.end(), [](const Rule &a, const Rule &b) {
+        return a.maxLevel < b.maxLevel;
+    });
+    m_rules.insert(qid, rules);
+
+    if (req.contains(QStringLiteral("auto")))
+        m_auto.insert(qid, req.value(QStringLiteral("auto")).toBool(true));
+
+    rebuildRules(qid);
+    saveState();
+    runAuto();
+    logMsg(QStringLiteral("网页：阶段规则 %1 条已更新").arg(rules.size()));
+
+    r.insert(QStringLiteral("ok"), true);
+    return r;
+}
+
+void ManagerWindow::applyWebServer()
+{
+    if (!m_web)
+        return;
+
+    if (!m_webEnabled)
+    {
+        m_web->stop();
+        m_hub->setSkipPort(0);
+        return;
+    }
+
+    // 网页服务和 CGA 挤在同一段端口里（14396~15395），必须让扫描跳过它，
+    // 否则会把自己的 401 JSON 当成一个「旧版 CGA」加进列表
+    m_hub->setSkipPort(static_cast<int>(m_webPort));
+    m_hub->dropPort(static_cast<int>(m_webPort));
+
+    if (m_webHash.isEmpty())
+    {
+        const QString pwd = m_web->newRandomPassword();
+        m_web->setPassword(pwd);
+        m_webSalt = m_web->salt();
+        m_webHash = m_web->hash();
+        saveState();
+        logMsg(QStringLiteral("网页控制已启用，访问口令：%1（点「网页控制…」可改）").arg(pwd));
+    }
+    else
+    {
+        m_web->setPasswordHash(m_webSalt, m_webHash);
+    }
+
+    QString err;
+    if (!m_web->start(m_webBind, m_webPort, &err))
+    {
+        logMsg(QStringLiteral("网页服务启动失败（端口 %1）：%2").arg(m_webPort).arg(err));
+        return;
+    }
+
+    if (m_webBind == QStringLiteral("0.0.0.0"))
+    {
+        const QList<QHostAddress> addrs = QNetworkInterface::allAddresses();
+        for (int i = 0; i < addrs.size(); ++i)
+        {
+            const QHostAddress a = addrs.at(i);
+            if (a.protocol() != QAbstractSocket::IPv4Protocol || a.isLoopback())
+                continue;
+            logMsg(QStringLiteral("手机/别的电脑可访问：http://%1:%2/")
+                       .arg(a.toString()).arg(m_webPort));
+        }
+        logMsg(QStringLiteral("外网访问建议走 Tailscale / ZeroTier 这类组网，别把端口直接映射到公网。"));
+    }
+    else
+    {
+        logMsg(QStringLiteral("本机浏览器打开：http://127.0.0.1:%1/").arg(m_webPort));
+    }
+}
+
+void ManagerWindow::webSettings()
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("网页控制（手机也能操作管理器）"));
+    dlg.setMinimumWidth(560);
+
+    QVBoxLayout *v = new QVBoxLayout(&dlg);
+    v->setSpacing(8);
+
+    QCheckBox *en = new QCheckBox(QStringLiteral("启用网页控制（管理器内嵌 HTTP，不占 CGA 端口）"), &dlg);
+    en->setChecked(m_webEnabled);
+    v->addWidget(en);
+
+    QComboBox *bind = new QComboBox(&dlg);
+    bind->addItem(QStringLiteral("只允许本机（127.0.0.1）"), QStringLiteral("127.0.0.1"));
+    bind->addItem(QStringLiteral("局域网/外网可访问（0.0.0.0）"), QStringLiteral("0.0.0.0"));
+    {
+        const int bi = bind->findData(m_webBind);
+        bind->setCurrentIndex(bi < 0 ? 0 : bi);
+    }
+
+    QSpinBox *port = new QSpinBox(&dlg);
+    port->setRange(1024, 65535);
+    port->setValue(m_webPort);
+
+    QLineEdit *pwd = new QLineEdit(&dlg);
+    pwd->setEchoMode(QLineEdit::Password);
+    pwd->setPlaceholderText(m_webHash.isEmpty()
+                                ? QStringLiteral("留空 = 自动生成 6 位数字口令")
+                                : QStringLiteral("留空 = 不改；想换就填新的"));
+    QPushButton *randBtn = new QPushButton(QStringLiteral("随机生成"), &dlg);
+    connect(randBtn, &QPushButton::clicked, this, [this, pwd]() {
+        pwd->setText(m_web->newRandomPassword());
+        pwd->setEchoMode(QLineEdit::Normal);
+    });
+
+    QHBoxLayout *pwdRow = new QHBoxLayout;
+    pwdRow->addWidget(pwd, 1);
+    pwdRow->addWidget(randBtn, 0);
+
+    QFormLayout *form = new QFormLayout;
+    form->addRow(QStringLiteral("监听地址"), bind);
+    form->addRow(QStringLiteral("端口"), port);
+    form->addRow(QStringLiteral("访问口令"), pwdRow);
+    v->addLayout(form);
+
+    QStringList urls;
+    if (m_webEnabled && m_web->isRunning())
+    {
+        if (m_webBind == QStringLiteral("0.0.0.0"))
+        {
+            const QList<QHostAddress> addrs = QNetworkInterface::allAddresses();
+            for (int i = 0; i < addrs.size(); ++i)
+            {
+                const QHostAddress a = addrs.at(i);
+                if (a.protocol() != QAbstractSocket::IPv4Protocol || a.isLoopback())
+                    continue;
+                urls << QStringLiteral("http://%1:%2/").arg(a.toString()).arg(m_webPort);
+            }
+        }
+        urls << QStringLiteral("http://127.0.0.1:%1/").arg(m_webPort);
+    }
+
+    QLabel *info = new QLabel(&dlg);
+    info->setWordWrap(true);
+    info->setText(QStringLiteral(
+                      "当前状态：%1\n%2\n\n"
+                      "用法：启用后手机和电脑在同一个 Tailscale/ZeroTier 网络里，"
+                      "在手机浏览器打开上面的地址，输口令登录。\n"
+                      "页面默认只读，要点「允许操作」再输一次口令才能下发命令，10 分钟有效；"
+                      "所有写操作记在 exe 同目录 manager-audit.log。")
+                      .arg(m_web->isRunning() ? QStringLiteral("运行中") : QStringLiteral("未运行"))
+                      .arg(urls.isEmpty() ? QStringLiteral("（启用后这里会显示访问地址）")
+                                          : urls.join(QStringLiteral("\n"))));
+    info->setStyleSheet(QStringLiteral("color:#444;"));
+    v->addWidget(info);
+
+    QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    v->addWidget(bb);
+
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+
+    m_webEnabled = en->isChecked();
+    m_webBind = bind->currentData().toString();
+    m_webPort = static_cast<quint16>(port->value());
+
+    const QString np = pwd->text().trimmed();
+    if (!np.isEmpty())
+    {
+        m_web->setPassword(np);
+        m_webSalt = m_web->salt();
+        m_webHash = m_web->hash();
+        logMsg(QStringLiteral("网页访问口令已更新"));
+    }
+
+    applyWebServer();
+    saveState();
+}
+
+// 队列上的三个勾选（自动重启 / 静止重启 / 静止秒数）：
+// 直接把值写进 exe 上那几个控件本身——控件信号会负责存盘 + 写回 CGA，
+// 所以手机上一点，exe 界面里同步变，CGA 脚本页也跟着变。
+QJsonObject ManagerWindow::webQueueOptions(const QJsonObject &req)
+{
+    QJsonObject r;
+    const QString qid = req.value(QStringLiteral("queue")).toString();
+    QueueView *v = m_queues.value(qid);
+    if (!v || !v->chkRestart)
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("没有这个队列"));
+        return r;
+    }
+
+    bool changed = false;
+
+    if (req.contains(QStringLiteral("restart")))
+    {
+        int m = req.value(QStringLiteral("restart")).toInt(1);
+        if (m < 0) m = 0;
+        if (m > 2) m = 2;
+        v->chkRestart->setCheckState(m == 2 ? Qt::Checked
+                                   : (m == 1 ? Qt::PartiallyChecked : Qt::Unchecked));
+        changed = true;
+    }
+    if (req.contains(QStringLiteral("idle")))
+    {
+        v->chkIdle->setChecked(req.value(QStringLiteral("idle")).toBool(false));
+        changed = true;
+    }
+    if (req.contains(QStringLiteral("idleSec")))
+    {
+        v->idleSpin->setValue(req.value(QStringLiteral("idleSec")).toInt(5));
+        changed = true;
+    }
+    if (req.contains(QStringLiteral("auto")) && v->autoChk)
+    {
+        v->autoChk->setChecked(req.value(QStringLiteral("auto")).toBool(true));
+        changed = true;
+    }
+
+    if (!changed)
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("没给要改的项"));
+        return r;
+    }
+
+    scheduleOptionsPush();     // 保证立刻下发，不等去抖
+    saveState();
+    logMsg(QStringLiteral("网页：%1 队列的勾选已同步（%2）")
+               .arg(qid)
+               .arg(v->chkRestart->checkState() == Qt::Checked
+                        ? QStringLiteral("自动重启：含战斗")
+                        : (v->chkRestart->checkState() == Qt::PartiallyChecked
+                               ? QStringLiteral("自动重启：仅平时")
+                               : QStringLiteral("自动重启：关"))));
+
+    r.insert(QStringLiteral("ok"), true);
+    return r;
+}
+
+// 队列批量执行：把手机上的选择写进 exe 的批量操作条，再走 runOps（同一套排队/战斗保护）
+QJsonObject ManagerWindow::webQueueRun(const QJsonObject &req)
+{
+    QJsonObject r;
+    const QString qid = req.value(QStringLiteral("queue")).toString();
+    QueueView *v = m_queues.value(qid);
+    if (!v)
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("没有这个队列"));
+        return r;
+    }
+    if (m_qnames.value(qid).isEmpty())
+    {
+        r.insert(QStringLiteral("ok"), false);
+        r.insert(QStringLiteral("msg"), QStringLiteral("队列是空的，先把角色加进来"));
+        return r;
+    }
+
+    if (req.contains(QStringLiteral("act")))
+    {
+        const QString act = req.value(QStringLiteral("act")).toString();
+        const int i = v->actSel->findData(act);
+        if (i < 0)
+        {
+            r.insert(QStringLiteral("ok"), false);
+            r.insert(QStringLiteral("msg"), QStringLiteral("不认识的动作：") + act);
+            return r;
+        }
+        v->actSel->setCurrentIndex(i);
+    }
+    if (req.contains(QStringLiteral("script")))
+    {
+        const QString path = req.value(QStringLiteral("script")).toString();
+        int i = v->scriptSel->findData(path);
+        if (i < 0 && !path.isEmpty())
+        {
+            const QString base = QFileInfo(path).fileName();
+            for (int k = 0; k < v->scriptSel->count(); ++k)
+            {
+                if (v->scriptSel->itemText(k) == base)
+                {
+                    i = k;
+                    break;
+                }
+            }
+        }
+        if (i >= 0)
+            v->scriptSel->setCurrentIndex(i);
+        else if (!path.isEmpty())
+        {
+            r.insert(QStringLiteral("ok"), false);
+            r.insert(QStringLiteral("msg"), QStringLiteral("脚本不在列表里：") + path);
+            return r;
+        }
+    }
+    if (req.contains(QStringLiteral("line")))
+        v->lineSpin->setValue(req.value(QStringLiteral("line")).toInt(1));
+    if (req.contains(QStringLiteral("delay")))
+    {
+        const int d = req.value(QStringLiteral("delay")).toInt(1500);
+        for (int k = 0; k < v->delaySel->count(); ++k)
+        {
+            if (v->delaySel->itemData(k).toInt() == d)
+            {
+                v->delaySel->setCurrentIndex(k);
+                break;
+            }
+        }
+    }
+    if (req.contains(QStringLiteral("restart")) && v->chkRestart)
+    {
+        const int m = req.value(QStringLiteral("restart")).toInt(1);
+        v->chkRestart->setCheckState(m == 2 ? Qt::Checked
+                                   : (m == 1 ? Qt::PartiallyChecked : Qt::Unchecked));
+    }
+    if (req.contains(QStringLiteral("idle")) && v->chkIdle)
+        v->chkIdle->setChecked(req.value(QStringLiteral("idle")).toBool(false));
+    if (req.contains(QStringLiteral("idleSec")) && v->idleSpin)
+        v->idleSpin->setValue(req.value(QStringLiteral("idleSec")).toInt(5));
+
+    v->list->clearSelection();          // 「对全队列执行」
+    runOps(qid, true);
+
+    logMsg(QStringLiteral("网页：对 %1 队列全队列执行（%2 个角色）")
+               .arg(qid).arg(m_qnames.value(qid).size()));
+
+    r.insert(QStringLiteral("ok"), true);
+    return r;
 }

@@ -23,6 +23,15 @@ CgaHub::CgaHub(QObject *parent)
     connect(&m_nam, &QNetworkAccessManager::finished, this, &CgaHub::onReplyFinished);
 }
 
+void CgaHub::dropPort(int port)
+{
+    if (m_inst.remove(port) > 0)
+    {
+        m_failCount.remove(port);
+        emit listChanged();
+    }
+}
+
 Instance CgaHub::instanceByPort(int port) const
 {
     return m_inst.value(port);
@@ -109,6 +118,8 @@ void CgaHub::fullScan()
     for (int p = kPortMin; p <= kPortMax; ++p)
     {
         // 已经认识的端口交给日常刷新，全量扫描只找「还没发现」的
+        if (p == m_skipPort)
+            continue;          // 自家网页服务的端口，别当 CGA 探
         if (!m_inst.contains(p))
             m_scanPorts.enqueue(p);
     }
@@ -157,7 +168,13 @@ void CgaHub::refreshKnown()
         return;
 
     for (int i = 0; i < ports.size(); ++i)
+    {
+        if (ports.at(i) == m_skipPort)
+            continue;
         m_scanPorts.enqueue(ports.at(i));
+    }
+    if (m_scanPorts.isEmpty())
+        return;
 
     m_emitted = false;
     m_logScanEnd = false;   // 日常刷新：只更新界面，不写「扫描完成」
@@ -187,18 +204,23 @@ void CgaHub::finishOne()
 
     if (m_pending == 0 && m_scanPorts.isEmpty())
     {
-        if (!m_emitted)
+        m_emitted = true;
+        emit listChanged();
+        if (m_logScanEnd)
         {
-            m_emitted = true;
-            emit listChanged();
-            if (m_logScanEnd)
-            {
-                m_logScanEnd = false;
-                emit logLine(QStringLiteral("扫描完成：%1 个实例").arg(m_inst.size()));
-            }
+            m_logScanEnd = false;
+            emit logLine(QStringLiteral("扫描完成：%1 个实例").arg(m_inst.size()));
         }
         return;
     }
+
+    // 边扫边刷新：扫到一半就能看到实例，不用等整轮扫完（每 120ms 最多刷一次）
+    if (m_emitTimer.elapsed() > 120)
+    {
+        m_emitTimer.restart();
+        emit listChanged();
+    }
+
     pumpScan();
 }
 
@@ -347,15 +369,51 @@ void CgaHub::refreshPorts(const QList<int> &ports)
 
     m_emitted = false;
     ++m_scanGen;
+    int n = 0;
     for (int i = 0; i < ports.size(); ++i)
     {
+        if (ports.at(i) == m_skipPort)
+            continue;
         ++m_pending;
+        ++n;
         probe(ports.at(i), false);
     }
-    emit logLine(QStringLiteral("先读上次记住的 %1 个端口").arg(ports.size()));
+    if (n > 0)
+        emit logLine(QStringLiteral("先读上次记住的 %1 个端口").arg(n));
 }
 
 // 自检一个端口：TCP 通不通、HTTP 回什么
+// 只探一小段端口（拉起一个 CGA 之后用它找端口，不用扫 1000 个）
+void CgaHub::scanRange(int from, int to)
+{
+    if (!m_scanPorts.isEmpty() || m_pending > 0)
+    {
+        emit logLine(QStringLiteral("正在刷新中，稍后再找端口"));
+        return;
+    }
+
+    m_scanPorts.clear();
+    for (int p = from; p <= to; ++p)
+    {
+        if (p >= kPortMin && p <= kPortMax && !m_inst.contains(p))
+            m_scanPorts.enqueue(p);
+    }
+
+    if (m_scanPorts.isEmpty())
+    {
+        emit logLine(QStringLiteral("%1~%2 没有可探的端口（都已知）").arg(from).arg(to));
+        return;
+    }
+
+    m_emitted = false;
+    m_logScanEnd = true;
+    ++m_scanGen;
+    m_emitTimer.restart();
+    emit logLine(QStringLiteral("在 %1~%2 里找新端口（%3 个）")
+                     .arg(from).arg(to).arg(m_scanPorts.size()));
+    pumpScan();
+}
+
 void CgaHub::diagnose(int port)
 {
     emit logLine(QStringLiteral("=== 自检 %1 ===").arg(port));

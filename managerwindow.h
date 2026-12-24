@@ -12,6 +12,7 @@
 #include "cgadata.h"
 
 class CgaHub;
+class WebServer;
 class CollapsibleSection;
 class QTableWidget;
 class QListWidget;
@@ -29,6 +30,15 @@ class ManagerWindow : public QMainWindow
 public:
     explicit ManagerWindow(QWidget *parent = 0);
     ~ManagerWindow();
+
+    // ---------------- 给网页控制入口用（webserver.cpp 调用）----------------
+    QJsonObject webState();                       // 全部实例 + 队列 + 规则 + 参数
+    QJsonObject webCommand(const QJsonObject &req);  // 单实例/批量动作
+    QJsonObject webQueue(const QJsonObject &req);    // 队列增删
+    QJsonObject webRules(const QJsonObject &req);    // 阶段规则改写
+    QJsonObject webQueueOptions(const QJsonObject &req);  // 队列上三个勾选（自动重启/静止重启/秒数）
+    QJsonObject webQueueRun(const QJsonObject &req);      // 队列批量执行（按 exe 上那套逻辑）
+    QJsonArray  webScripts() const;                  // 可选脚本列表
 
 private slots:
     void onListChanged();
@@ -73,6 +83,10 @@ private:
     void removeSelected(const QString &qid);
     void runOps(const QString &qid, bool all);
     void runAuto();
+    void launchCga();               // 拉起一个 CGA，然后只在那一段端口里找它的端口
+    void addPortManual();           // 手动指定一个端口加入
+    void webSettings();             // 「网页控制…」设置对话框（开关/监听/端口/口令）
+    void applyWebServer();          // 按当前设置启动或停止内置 HTTP 服务
 
     QStringList tableSelectedNames() const;
     QVector<int> tableSelectedPorts() const;
@@ -134,8 +148,17 @@ private:
     QCheckBox *m_autoRefresh = 0;
     QComboBox *m_intervalSel = 0;   // 自动刷新间隔（毫秒）
     QList<int> m_savedPorts;        // 上次见过的端口，启动时先读它们，不等扫描
+    QString m_cgaExe;               // 上次选的 CGAssistant.exe 路径
     QTimer m_fastTimer;
     QTimer m_slowTimer;
+
+    // 网页控制（内置 HTTP 服务，手机浏览器用）
+    WebServer *m_web = 0;
+    bool m_webEnabled = false;
+    QString m_webBind;                  // 127.0.0.1 或 0.0.0.0
+    quint16 m_webPort = 14900;
+    QString m_webSalt;                  // 口令只存 salt + sha256
+    QString m_webHash;
 
     QMap<QString, QueueView *> m_queues;
     QMap<QString, QStringList> m_qnames;

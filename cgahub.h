@@ -10,6 +10,7 @@
 #include <QNetworkAccessManager>
 #include <QTimer>
 #include <QPointer>
+#include <QElapsedTimer>
 #include "cgadata.h"
 
 class QNetworkReply;
@@ -30,6 +31,9 @@ public:
     void refreshKnown();    // 只刷已知端口
     void refreshPorts(const QList<int> &ports);   // 直接读指定端口（启动时先用上次的端口）
     void diagnose(int port);                      // 自检：TCP 能否连 + HTTP 返回码和内容
+    void scanRange(int from, int to);             // 只探指定一小段端口（比如刚拉起的 CGA）
+    void setSkipPort(int port) { m_skipPort = port; }   // 跳过自家网页服务的端口（否则会把它当实例）
+    void dropPort(int port);                      // 从列表里直接删掉某个端口
 
     // action: load / start / stop / restart
     void enqueueActions(const QVector<int> &ports, const QString &action, const QJsonObject &payload);
@@ -73,6 +77,7 @@ private:
     QQueue<int> m_scanPorts;
     int m_scanGen = 0;         // 扫描轮次号，防止上一轮的兜底定时器误触发
     bool m_logScanEnd = false; // 只有全量扫描结束才打「扫描完成」，日常刷新不打（避免刷屏）
+    int m_skipPort = 0;
     int m_scanActive = 0;
     int m_pending = 0;
     bool m_emitted = true;
@@ -80,6 +85,7 @@ private:
     QQueue<ActItem> m_acts;
     bool m_actBusy = false;
     QTimer m_actGap;
+    QElapsedTimer m_emitTimer;   // 扫描过程中边扫边刷新界面（节流）
 };
 
 #endif // CGAHUB_H

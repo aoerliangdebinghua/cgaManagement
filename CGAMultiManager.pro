@@ -13,18 +13,15 @@ SOURCES += \
     main.cpp \
     managerwindow.cpp \
     cgahub.cpp \
+    webserver.cpp \
     widgets.cpp
 
 HEADERS += \
     managerwindow.h \
     cgahub.h \
     cgadata.h \
+    webserver.h \
     widgets.h
 
-DISTFILES += \
-    使用说明.txt \
-    编译.bat
-
 msvc: QMAKE_CXXFLAGS += /utf-8
-win32: VERSION = 1.1.0.0
-win32: RC_ICONS = CGAMultiManager.ico
+win32: VERSION = 1.0.0.0
