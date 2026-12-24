@@ -20,7 +20,8 @@
 // ------------------------------------------------------------------
 // 手机页面（内嵌，不依赖外网任何资源）
 // ------------------------------------------------------------------
-static const char *kPage = R"HTML(<!doctype html>
+static const char *kPage =
+    R"HTML(<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
@@ -51,9 +52,7 @@ details[open]>summary:before{content:"▾"}
 table{border-collapse:collapse;font-size:12px;white-space:nowrap}
 th,td{border:1px solid #e6e9ee;padding:3px 6px;text-align:left}
 th{background:#f2f4f7;position:sticky;top:0;z-index:1;font-weight:600}
-td.opcell{padding:0;border-top:0;background:#fafbfc}
-tr.bat td.opcell{background:#fffaf2}
-.oprow{display:flex;gap:4px;align-items:center;padding:4px 6px;flex-wrap:wrap}
+td.op{display:flex;gap:3px;align-items:center;border:0;padding:2px 4px}
 tr.bat td{background:#fffaf2}
 .ops{display:flex;gap:5px;flex-wrap:wrap;align-items:center;margin-bottom:7px}
 .ck{display:inline-flex;align-items:center;gap:4px;font-size:12px}
@@ -97,7 +96,7 @@ tr.bat td{background:#fffaf2}
     <summary>总列表（所有运行中的 CGA）<span class="sub" id="tstamp"></span></summary>
     <div class="body"><div class="tw"><table id="tbl">
       <thead><tr><th>状态</th><th>端口</th><th>帐号</th><th>子账号</th><th>线路</th><th>角色</th>
-      <th>等级</th><th>出战宠物</th><th>宠等</th><th>队伍</th><th>地图</th><th>脚本</th></tr></thead>
+      <th>等级</th><th>出战宠物</th><th>宠等</th><th>队伍</th><th>地图</th><th>脚本</th><th>操作</th></tr></thead>
       <tbody id="tb"></tbody></table></div></div>
   </details>
 
@@ -108,7 +107,8 @@ tr.bat td{background:#fffaf2}
       <div class="chips" id="names-lv"></div>
       <div class="rules">
         <div class="h"><span>阶段规则（取队列内最低等级，命中最近的一档）</span>
-          <button class="s" onclick="addRule()">添加一档</button></div>
+)HTML"
+    R"HTML(          <button class="s" onclick="addRule()">添加一档</button></div>
         <div id="rules"></div>
         <div class="sub" id="ruleprev"></div>
         <button class="s p" style="margin-top:4px" onclick="saveRules()">保存并生效</button>
@@ -201,18 +201,19 @@ function render(){
         +'<td>'+(x.line>0?x.line:'—')+'</td><td><b>'+esc(x.name||'—')+'</b></td>'
         +'<td>'+(x.lv>0?x.lv:'—')+'</td><td>'+esc(x.pet||'（未出战）')+'</td>'
         +'<td>'+(x.petlv>0?x.petlv:'—')+'</td><td>'+esc(team)+'</td><td>'+esc(mp)+'</td>'
-        +'<td>'+esc(sc)+'</td></tr>'
-        +'<tr'+(x.inbattle?' class="bat"':'')+'><td colspan="12" class="opcell"><div class="oprow">'
+        +'<td>'+esc(sc)+'</td>'
+        +'<td class="op">'
         +'<button class="s" onclick="cmd(\'restart\','+x.port+')">重载</button>'
         +'<button class="s" onclick="cmd(\'stop\','+x.port+')">停止</button>'
         +'<button class="s" onclick="lineOf('+x.port+','+(x.line||1)+')">改线</button>'
         +'<button class="s d" onclick="cmd(\'logout\','+x.port+')">登出</button>'
         +'<select onchange="qadd('+x.port+',this.value);this.value=\'\'"><option value="">入队…</option>'
         +'<option value="lv">练级</option><option value="chore">杂务</option><option value="out">移出</option></select>'
-        +'</div></td></tr>';
+        +'</td></tr>';
     }
-    if(!h)h='<tr><td colspan="12" class="sub">没有实例：点「全量扫描」，并确认电脑上的 CGA 都在运行。</td></tr>';
-    $('tb').innerHTML=h;
+    if(!h)h='<tr><td colspan="13" class="sub">没有实例：点「全量扫描」，并确认电脑上的 CGA 都在运行。</td></tr>';
+)HTML"
+    R"HTML(    $('tb').innerHTML=h;
   }
 
   // ---- 两个队列 ----
@@ -283,15 +284,8 @@ function renderRules(){
     rulesSig=sig; rulesLocal=JSON.parse(JSON.stringify(rules));
     drawRules();
   }
-  var autoLv=((S&&S.auto)||{}).lv!==false;
-  var txt;
-  if(!autoLv)txt='当前：自动换脚本已关（规则只保存不自动执行）';
-  else if(!S.lvminOk)txt='当前：'+(S.lvwhy||'—');
-  else{
-    var tgt=S.lvtarget||'';
-    txt='当前：队列最低 Lv'+S.lvmin+' → '+(tgt?('脚本 '+tgt.split(/[\\/]/).pop()):'无匹配档位');
-  }
-  $('ruleprev').textContent=txt;
+  var prev=((S&&S.qopts)||{}).lv||{};
+  $('ruleprev').textContent='当前生效：'+(prev.auto===false?'自动换脚本已关':'看队列最低等级命中档位');
 }
 function drawRules(){
   var h='';
@@ -316,7 +310,8 @@ async function cmd(action,port,extra){
   if(needUnlock())return;
   if(action==='logout'||action==='stop'){if(!confirm('确定对端口 '+port+' 执行「'+action+'」？'))return}
   var j=await api('/api/cmd',Object.assign({action:action,ports:[port]},extra||{}));
-  toast(j.ok?'已下发'+(j.msg?('（'+j.msg+'）'):''):'失败：'+(j.msg||''),!j.ok); load();
+)HTML"
+    R"HTML(  toast(j.ok?'已下发'+(j.msg?('（'+j.msg+'）'):''):'失败：'+(j.msg||''),!j.ok); load();
 }
 function lineOf(port,cur){
   var n=prompt('换成几线？(1-30)',cur||1); if(!n)return;
@@ -373,6 +368,7 @@ async function boot(){
 boot();
 </script></body></html>
 )HTML";
+
 
 
 WebServer::WebServer(ManagerWindow *win, QObject *parent)
